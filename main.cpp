@@ -143,7 +143,7 @@ namespace {
 
     bool debug_messages = false;
 
-    uint8_t scan_interval_secs = 5; // s
+    uint8_t scan_duration_secs = 5; // s
     uint16_t user_input_timeout_ms = 15000; // ms
 
     std::string provided_filename;
@@ -187,7 +187,7 @@ namespace {
 
         for (auto &[date, time, value, meal_ctx]: measurements | std::views::values) {
             if (output_measurement_unit == MG_PER_DL) {
-                value *= 18.02f;
+                value *= 18.016f;
             }
 
             outFile << std::format("{:%Y-%m-%d}", date) << " " << std::format("{:%H:%M:%S}", time) << "," <<
@@ -272,7 +272,7 @@ namespace {
                                    ? convert_med_float_16(value[13], value[12], inc_exp)
                                    : convert_med_float_16(value[11], value[10], inc_exp);
 
-        // convert from mg/dL ro mmol/L
+        // convert from mg/dL to mmol/L
         if (!glucose_concentration_in_units_of_mol_per_l) {
             measured_value /= 18.016f;
         }
@@ -352,14 +352,14 @@ Read measurements from glucose meter device \n\
 \n\
   -d, --debug                  display debug messages\n\
   -u, --unit=UNIT              choose output measurement unit. UNIT types are [mmol] (for mmol per liter; default unit) or [mg] (mg per dL)\n\
-  -s, --scan-interval=SECONDS  scan interval (in seconds). Default is 5 seconds.\n\
+  -s, --scan-duration=SECONDS  scan duration (in seconds). Default is 5 seconds.\n\
   -f, --filename=FILENAME                  set output filename. Overrides automatic filename creation.\n\
 \n";
     }
 
 
     bool parse_options(const char **argv) {
-        argh::parser cmdl({"-u", "--unit", "-f", "-s", "--scan-interval"});
+        argh::parser cmdl({"-u", "--unit", "-f", "-s", "--scan-duration"});
         cmdl.parse(argv);
 
         const std::filesystem::path fullPath = cmdl[0];
@@ -394,15 +394,15 @@ Read measurements from glucose meter device \n\
             }
         }
 
-        if (std::string scan_interval_str = cmdl({"s", "scan-interval"}).str(); !scan_interval_str.empty()) {
+        if (std::string scan_duration_str = cmdl({"s", "scan-duration"}).str(); !scan_duration_str.empty()) {
             try {
-                const auto s_interval = static_cast<uint8_t>(stoi(scan_interval_str));
-                scan_interval_secs = s_interval;
+                const auto s_duration = static_cast<uint8_t>(stoi(scan_duration_str));
+                scan_duration_secs = s_duration;
                 if (debug_messages) {
-                    std::cout << "Scan interval: " << static_cast<int>(scan_interval_secs) << '\n';
+                    std::cout << "Scan duration: " << static_cast<int>(scan_duration_secs) << '\n';
                 }
             } catch ([[maybe_unused]] const std::exception &e) {
-                std::cerr << "Invalid value for scan interval: " << scan_interval_str << '\n';
+                std::cerr << "Invalid value for scan duration: " << scan_duration_str << '\n';
                 return false;
             }
         }
@@ -1208,8 +1208,8 @@ int main(int argc, const char *argv[]) {
         (*start_discovery_mp)();
 
         // Sleep N seconds
-        std::cout << "Scanning for " << static_cast<int>(scan_interval_secs) << " seconds...\n";
-        std::this_thread::sleep_for(std::chrono::seconds(scan_interval_secs));
+        std::cout << "Scanning for " << static_cast<int>(scan_duration_secs) << " seconds...\n";
+        std::this_thread::sleep_for(std::chrono::seconds(scan_duration_secs));
 
         // Call the stop discover proxy
         (*stop_discovery_mp)();
@@ -1641,7 +1641,7 @@ int main(int argc, const char *argv[]) {
         options["type"] = DBus::Variant(std::string("request"));
 
 
-        // // 1. Send "Report Number of Stored Records" (Opcode 0x04, Operator 0x01 = All records)
+        // // Send "Report Number of Stored Records" (Opcode 0x04, Operator 0x01 = All records)
         // const std::vector<uint8_t> count_cmd{0x04, 0x01};
         // auto count_call = write_value->create_call_message();
         // count_call << count_cmd << options;
