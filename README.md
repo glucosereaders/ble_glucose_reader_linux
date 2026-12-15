@@ -16,3 +16,38 @@ Measurements are stored to file with name format:
 [device name]\_[date]\_[time].[csv|json]
 
 
+Build dependencies:
+
+
+1. cmake (>= 3.22)
+
+Debian:  
+sudo apt install cmake
+
+
+2. c++ compiler (g++-14)
+
+Debian:  
+sudo apt install build-essential
+
+
+3. pkgconf
+
+Debian:  
+sudo apt install pkgconf
+
+
+4. sigc++-3.0
+
+Debian:  
+sudo apt install libsigc++-3.0-dev
+
+
+
+Build:
+
+1. cmake -S . -B build2.
+
+2. cmake --build build
+
+
