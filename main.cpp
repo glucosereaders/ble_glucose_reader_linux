@@ -139,7 +139,13 @@ namespace {
         MG_PER_DL // milligrams per deciliter
     };
 
+    enum OutputFileFormat {
+        CSV,
+        JSON
+    };
+
     MeasurementUnit output_measurement_unit = MMOL_PER_L;
+    OutputFileFormat output_file_format = CSV;
 
     bool debug_messages = false;
 
@@ -151,12 +157,12 @@ namespace {
 
     std::string convert_meal_context_to_string(const uint8_t meal_context) {
         switch (meal_context) {
-            case 1: return "Preprandial";
-            case 2: return "Postprandial";
-            case 3: return "Fasting";
-            case 4: return "Casual";
-            case 5: return "Bedtime";
-            default: return "Unknown";
+            case 1: return "\"Preprandial\"";
+            case 2: return "\"Postprandial\"";
+            case 3: return "\"Fasting\"";
+            case 4: return "\"Casual\"";
+            case 5: return "\"Bedtime\"";
+            default: return "\"Unknown\"";
         }
     }
 
@@ -169,9 +175,20 @@ namespace {
         if (!provided_filename.empty()) {
             output_filename = provided_filename;
         } else {
-            output_filename = selected_device.name + std::format("_{:%Y%m%d_%H%M%S}.csv",
+            std::string file_extension;
+            switch (output_file_format) {
+                case CSV:
+                    file_extension = "csv";
+                    break;
+                case JSON:
+                    file_extension = "json";
+                    break;
+                default:
+                    file_extension = "csv";
+            }
+            output_filename = selected_device.name + std::format("_{:%Y%m%d_%H%M%S}.{}",
                                                                  std::chrono::floor<std::chrono::seconds>(
-                                                                     local_time.get_local_time()));
+                                                                     local_time.get_local_time()), file_extension);
         }
 
         std::filesystem::remove(output_filename);
@@ -182,21 +199,54 @@ namespace {
             return;
         }
 
-        // Header
-        outFile << "date_time,measured_value,meal_context\n";
+        // if (output_file_format == CSV) {
+        //     // Header
+        //     outFile << "date_time,measured_value,meal_context\n";
+        // }
+
+        if (output_file_format == JSON) {
+            outFile << "[\n";
+        }
+
+        bool first = true;
 
         for (auto &[date, time, value, meal_ctx]: measurements | std::views::values) {
+
+            if (!first) {
+                if (output_file_format == JSON) {
+                    outFile << ',';
+                }
+                outFile << '\n';
+            }
+
+            if (output_file_format == JSON) {
+                outFile << "  [";
+            }
+
             if (output_measurement_unit == MG_PER_DL) {
                 value *= 18.016f;
             }
 
-            outFile << std::format("{:%Y-%m-%d}", date) << " " << std::format("{:%H:%M:%S}", time) << "," <<
-                    std::format("{:.1f}", value) << ",";
+            outFile << std::format("\"{:%Y-%m-%d}", date) << " " << std::format("{:%H:%M:%S}\"", time) << ",";
+            if (output_measurement_unit == MG_PER_DL) {
+                outFile << static_cast<int>(std::lround(value));
+            } else {
+                outFile << std::format("{:.1f}", value);
+            }
 
             if (meal_ctx != 0) {
-                outFile << convert_meal_context_to_string(meal_ctx);
+                outFile << "," << convert_meal_context_to_string(meal_ctx);
             }
-            outFile << "\n";
+
+            if (output_file_format == JSON) {
+                outFile << "]";
+            }
+
+            first = false;
+        }
+
+        if (output_file_format == JSON) {
+            outFile << "\n]\n";
         }
 
         outFile.close();
@@ -350,16 +400,18 @@ namespace {
         std::cout << "Usage: " << app_name << " [OPTION]...\n\
 Read measurements from glucose meter device \n\
 \n\
+  -h, --help                   display this help and exit\n\
   -d, --debug                  display debug messages\n\
   -u, --unit=UNIT              choose output measurement unit. UNIT types are [mmol] (for mmol per liter; default unit) or [mg] (mg per dL)\n\
   -s, --scan-duration=SECONDS  scan duration (in seconds). Default is 5 seconds.\n\
-  -f, --filename=FILENAME                  set output filename. Overrides automatic filename creation.\n\
+  -f, --filename=FILENAME      set output filename. Overrides automatic filename creation.\n\
+  -o, --output=FORMAT          set output format. FORMAT types are [csv] (comma separated values; default output) or [json] (JavaScript Object Notation).\n\
 \n";
     }
 
 
     bool parse_options(const char **argv) {
-        argh::parser cmdl({"-u", "--unit", "-f", "-s", "--scan-duration"});
+        argh::parser cmdl({"-h", "--help", "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-d", "--debug", "-o", "--output"});
         cmdl.parse(argv);
 
         const std::filesystem::path fullPath = cmdl[0];
@@ -378,12 +430,12 @@ Read measurements from glucose meter device \n\
 
 
         if (std::string provided_unit = cmdl({"u", "unit"}).str(); !provided_unit.empty()) {
-            if (provided_unit == "mmol") {
+            if (provided_unit == "mmol" || provided_unit == "MMOL") {
                 if (debug_messages) {
                     std::cout << "Provided unit = mmol/L (EU)\n";
                 }
                 output_measurement_unit = MMOL_PER_L;
-            } else if (provided_unit == "mg") {
+            } else if (provided_unit == "mg" || provided_unit == "MG") {
                 if (debug_messages) {
                     std::cout << "Provided unit = mg/dL (US)\n";
                 }
@@ -409,6 +461,23 @@ Read measurements from glucose meter device \n\
 
         if (std::string filename_str = cmdl({"f", "filename"}).str(); !filename_str.empty()) {
             provided_filename = filename_str;
+        }
+
+        if (std::string output_format = cmdl({"o", "output"}).str(); !output_format.empty()) {
+            if (output_format == "csv" || output_format == "CSV") {
+                if (debug_messages) {
+                    std::cout << "Output format = CSV\n";
+                }
+                output_file_format = CSV;
+            } else if (output_format == "json" || output_format == "JSON") {
+                if (debug_messages) {
+                    std::cout << "Output format = JSON\n";
+                }
+                output_file_format = JSON;
+            } else {
+                std::cerr << "Invalid value for output format: " << output_format << '\n';
+                return false;
+            }
         }
 
         return true;
@@ -634,9 +703,9 @@ static void on_properties_changed_for_racp([[maybe_unused]] const std::string &i
         if (value.size() != 4) {
             std::cerr << "Invalid response size: " << value.size() << "\n";
         } else {
-
             if (value[0] != 0x06 || value[1] != 0x00 || value[2] != 0x01) {
-                std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
+                std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase <<
+                        std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
             }
 
             if (value[3] == 0x06) {
@@ -646,7 +715,6 @@ static void on_properties_changed_for_racp([[maybe_unused]] const std::string &i
             if (value[3] == 0x08) {
                 std::cerr << "Retrieving records from device did not complete\n";
             }
-
         }
 
 
@@ -676,7 +744,6 @@ static void on_properties_changed_for_glucose_measurement_context([[maybe_unused
     }
 
     if (changed_props.contains("Value")) {
-
         // TODO:  handle optional flags correcly
 
         const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
@@ -890,7 +957,6 @@ static bool get_selection() {
                         return false;
                     }
                     if (debug_messages) {
-
                         std::cout << std::format("\nSelected: {}\n", glucose_devices[dev_index].name);
                     }
                     selected_device = glucose_devices[dev_index];
