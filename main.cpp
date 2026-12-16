@@ -800,15 +800,15 @@ static void add_glucose_device(DBus::Path path, InterfaceMap interfaces, bool ac
 
                     // check to see if the device is already discovered
                     std::vector<GlucoseDevice>::iterator it;
-                    bool found;
+                    bool not_found;
                     {
                         std::scoped_lock lock(devices_vector_mutex);
                         it = std::ranges::find_if(glucose_devices,
                                                   [&](const GlucoseDevice &d) { return d.path == path; });
-                        found = (it == glucose_devices.end());
+                        not_found = (it == glucose_devices.end());
                     }
 
-                    if (found) {
+                    if (not_found) {
                         if (debug_messages) {
                             std::cout << "Registering new device: " << path << '\n';
                         }
@@ -851,7 +851,7 @@ static void add_glucose_device(DBus::Path path, InterfaceMap interfaces, bool ac
                             glucose_devices.push_back(device);
                         }
                     } else {
-                        std::cerr << "Need tp update device" << std::endl;
+                        std::cerr << "Invalid state: Bug? Need to update device" << std::endl;
                     }
                 }
             }

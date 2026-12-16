@@ -27,7 +27,7 @@ include(FetchContent)
 FetchContent_Declare(
         dbus_cxx
         GIT_REPOSITORY "${DBUS_CXX_URL}"
-        GIT_TAG        2.6.2
+        GIT_TAG        master
         GIT_SHALLOW    YES
 )
 FetchContent_MakeAvailable(dbus_cxx)
