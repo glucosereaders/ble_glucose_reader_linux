@@ -46,7 +46,7 @@ sudo apt install libsigc++-3.0-dev
 
 Build:
 
-1. cmake -S . -B build2.
+1. cmake -S . -B build.
 
 2. cmake --build build
 
