@@ -199,11 +199,6 @@ namespace {
             return;
         }
 
-        // if (output_file_format == CSV) {
-        //     // Header
-        //     outFile << "date_time,measured_value,meal_context\n";
-        // }
-
         if (output_file_format == JSON) {
             outFile << "[\n";
         }
@@ -254,18 +249,8 @@ namespace {
     }
 
 
-    float convert_med_float_16(const uint8_t hi, const uint8_t lo, const int add_to_exp) {
 
-
-        const auto exp = hi >> 7 == 1 ? -((static_cast<uint8_t>(~hi) >> 4) + 1) : hi >> 4;
-        const auto mantissa = lo | ((hi & 0x0f) << 8);
-
-        const auto value = static_cast<float>(mantissa * std::pow(10, exp + add_to_exp));
-
-        return value;
-    }
-
-    float medfloat16ToFloat(uint8_t lsb, uint8_t msb, const int add_to_exp) {
+    float convert_med_float_16(uint8_t lsb, uint8_t msb, const int add_to_exp) {
         // Combine little-endian octets (byte 0 = LSB, byte 1 = MSB)
         uint16_t raw = static_cast<uint16_t>(lsb) | (static_cast<uint16_t>(msb) << 8);
 
@@ -379,8 +364,8 @@ namespace {
 
         // Read measured value, converting from medfloat16
         float measured_value = time_offset_field_present
-                                   ? medfloat16ToFloat(value[12], value[13], inc_exp)
-                                   : medfloat16ToFloat(value[10], value[11], inc_exp);
+                                   ? convert_med_float_16(value[12], value[13], inc_exp)
+                                   : convert_med_float_16(value[10], value[11], inc_exp);
 
         if (!std::isfinite(measured_value)) {
             return std::nullopt;
@@ -410,47 +395,77 @@ namespace {
     }
 
 
-    GlucoseDevice create_device_from_properties(
+    std::optional<GlucoseDevice> create_device_from_properties(
         const std::map<std::string, std::map<std::string, DBus::Variant> >::mapped_type &props,
         const bool active_device) {
+        if (props.empty())
+            return std::nullopt;
+
         auto device = GlucoseDevice{};
-        device.address = props.at("Address").to_string();
-        device.address_type = props.at("AddressType").to_string();
+
+        if (props.contains("Address")) {
+            device.address = props.at("Address").to_string();
+        }
+
+        if (props.contains("AddressType")) {
+            device.address_type = props.at("AddressType").to_string();
+        }
+
         if (props.contains("Name")) {
             device.name = props.at("Name").to_string();
         }
-        device.connected = props.at("Connected").to_bool();
+
+        if (props.contains("Connected")) {
+            device.connected = props.at("Connected").to_bool();
+        }
+
         if (props.contains("Appearance")) {
             device.appearance = props.at("Appearance").to_uint16();
         }
+
         if (props.contains("Class")) {
             device.class_of_device = props.at("Class").to_uint32();
         }
-        device.bonded = props.at("Bonded").to_bool();
-        device.paired = props.at("Paired").to_bool();
-        device.trusted = props.at("Trusted").to_bool();
-        device.services_resolved = props.at("ServicesResolved").to_bool();
+
+        if (props.contains("Bonded")) {
+            device.bonded = props.at("Bonded").to_bool();
+        }
+
+        if (props.contains("Paired")) {
+            device.paired = props.at("Paired").to_bool();
+        }
+
+        if (props.contains("Trusted")) {
+            device.trusted = props.at("Trusted").to_bool();
+        }
+
+        if (props.contains("ServicesResolved")) {
+            device.services_resolved = props.at("ServicesResolved").to_bool();
+        }
 
         if (active_device) {
             device.active = active_device;
             if (props.contains("AdvertisingFlags")) {
                 auto data = props.at("AdvertisingFlags");
-                const auto vflags = data.to_vector<uint8_t>();
-                //std::cout << "[DBUS message] -> AdvertisingFlags: size = " << vflags.size() << "\n";
-                if (debug_messages) {
-                    std::cout << " -> AdvertisingFlags: ";
-                    for (const auto flag_char: vflags) {
-                        std::cout << std::hex << std::setw(2) << std::setfill('0')
-                                << static_cast<unsigned int>(flag_char) << " ";
-                    }
-                    std::cout << std::dec << std::endl;
-                }
 
-                const auto flags = vflags[0];
-                const bool discoverable = flags & 0x01 || flags & 0x02;
-                device.discoverable = discoverable;
+                const auto vflags = data.to_vector<uint8_t>();
+                if (!vflags.empty()) {
+                    if (debug_messages) {
+                        std::cout << " -> AdvertisingFlags: ";
+                        for (const auto flag_char: vflags) {
+                            std::cout << std::hex << std::setw(2) << std::setfill('0')
+                                    << static_cast<unsigned int>(flag_char) << " ";
+                        }
+                        std::cout << std::dec << std::endl;
+                    }
+
+                    const auto flags = vflags[0];
+                    const bool discoverable = flags & 0x01 || flags & 0x02;
+                    device.discoverable = discoverable;
+                }
             }
         }
+
         return device;
     }
 
@@ -799,7 +814,6 @@ Read measurements from glucose meter device \n\
                                                                [[maybe_unused]] const std::vector<std::string> &
                                                                invalidated_props,
                                                                [[maybe_unused]] const DBus::Path &sender_path) {
-
         if (interface != "org.bluez.GattCharacteristic1") {
             if (debug_messages) {
                 std::cout << " -> Unexpected interface: " << interface << "\n";
@@ -900,12 +914,6 @@ Read measurements from glucose meter device \n\
             if (const auto &props = interfaces.at("org.bluez.Device1"); props.contains("UUIDs")) {
                 for (DBus::Variant uuids = props.at("UUIDs"); const auto &uuid: uuids.to_vector<std::string>()) {
                     if (uuid == GLUCOSE_SERVICE_UUID) {
-                        //std::cout << "Found device: " << path << '\n';
-                        // for (const auto &[key, value]: props) {
-                        //     std::cout << "Key: " << key << '\n';
-                        // }
-
-
                         // check to see if the device is already discovered
                         bool not_found;
                         {
@@ -920,9 +928,15 @@ Read measurements from glucose meter device \n\
                             if (debug_messages) {
                                 std::cout << "Registering new device: " << path << '\n';
                             }
-                            GlucoseDevice device = create_device_from_properties(props, active_device);
-                            device.path = path;
+                            auto device_result = create_device_from_properties(props, active_device);
 
+                            if (!device_result) {
+                                return;
+                            }
+
+                            auto device = device_result.value();
+
+                            device.path = path;
 
                             // Add listener for updates to AdvertisingFlags
                             if (debug_messages) {
@@ -1133,6 +1147,10 @@ Read measurements from glucose meter device \n\
             if (auto service_it = interfaces.find("org.bluez.GattService1"); service_it != interfaces.end()) {
                 const PropertyMap &property_map = service_it->second;
 
+                if (!property_map.contains("UUID") || !property_map.contains("Primary")) {
+                    continue;
+                }
+
                 if (debug_messages) {
                     const bool primary = property_map.at("Primary").to_bool();
 
@@ -1142,19 +1160,17 @@ Read measurements from glucose meter device \n\
                 }
 
                 if (std::string uuid = property_map.at("UUID").to_string(); uuid == GLUCOSE_SERVICE_UUID) {
-                    // std::cout << "Glucose service found at path: " << path << "\n";
                     auto service_path = path;
 
-                    for (auto &[cpath, cinterfaces]: map) {
+                    for (auto &[cpath, characteristics]: map) {
                         if (cpath.rfind(service_path + "/", 0) != 0) {
                             continue;
                         }
-                        if (auto characteristic_it = cinterfaces.find("org.bluez.GattCharacteristic1");
-                            characteristic_it != cinterfaces.end()) {
+                        if (auto characteristic_it = characteristics.find("org.bluez.GattCharacteristic1");
+                            characteristic_it != characteristics.end()) {
                             const PropertyMap &characteristic_property_map = characteristic_it->second;
                             std::string characteristic_uuid = characteristic_property_map.at("UUID").to_string();
-                            // std::cout << "Found Characteristic at: " << path << "\n" << "  UUID:    " << uuid << "\n";
-                            // print_characteristic_properties(property_map);
+
                             if (characteristic_uuid == RECORD_ACCESS_CONTROL_POINT_CHARACTERISTIC_UUID) {
                                 racp_characteristic = get_characteristic(cpath, characteristic_property_map);
                             }
@@ -1784,7 +1800,8 @@ int main(int argc, const char *argv[]) {
                 std::cout << "Sent request to device.\n";
             }
         } catch (const DBus::Error &e) {
-            std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: " << e.name() << " - " << e.message() << std::endl;
+            std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: " << e.name()
+                    << " - " << e.message() << std::endl;
 
             return EXIT_FAILURE;
         }
