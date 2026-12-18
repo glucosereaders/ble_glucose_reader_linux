@@ -290,7 +290,7 @@ namespace {
             return std::nullopt;
 
         // Minimum size of value array
-        auto min_size = 10;
+        size_t min_size = 10;
 
         // Check flags
         const auto flags = value[0];
@@ -334,6 +334,12 @@ namespace {
         const auto second = static_cast<std::uint8_t>(value[9]);
 
         const auto ymd = std::chrono::year(year) / std::chrono::month(month) / std::chrono::day(day);
+
+        if (!ymd.ok()) {
+            std::cerr << "\nInvalid date\n";
+            return std::nullopt;
+        }
+
         const std::chrono::hh_mm_ss hms{
             std::chrono::hours(hour) + std::chrono::minutes(minute) + std::chrono::seconds(second)
         };
@@ -343,6 +349,8 @@ namespace {
         if (time_offset_field_present) {
             time_offset = static_cast<std::int16_t>(value[10] | (value[11] << 8));
         }
+
+
 
         // Convert base time
         const auto tp = std::chrono::sys_days(ymd) + hms.to_duration() + std::chrono::minutes(time_offset);
@@ -484,12 +492,11 @@ Read measurements from glucose meter device \n\
     }
 
 
-    bool parse_options(const char **argv) {
+    bool parse_options(const int argc, const char **argv) {
         argh::parser cmdl({
-            "-h", "--help", "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-d", "--debug", "-o",
-            "--output"
+            "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-o", "--output"
         });
-        cmdl.parse(argv);
+        cmdl.parse(argc, argv);
 
         const std::filesystem::path fullPath = cmdl[0];
         const auto app_name = fullPath.filename().string();
@@ -836,7 +843,7 @@ Read measurements from glucose meter device \n\
                 return;
             }
 
-            auto min_size = 3;
+            size_t min_size = 3;
 
             const auto flags = value[0];
             const bool has_carbohydrate = (flags & (1 << 0)) != 0;
@@ -1069,8 +1076,8 @@ Read measurements from glucose meter device \n\
                 try {
                     {
                         std::scoped_lock lock(devices_vector_mutex);
-                        const int dev_index = std::stoi(dev_number) - 1;
-                        if (dev_index < 0 || dev_index >= glucose_devices.size()) {
+                        const auto dev_index = std::stoi(dev_number) - 1;
+                        if (dev_index < 0 || dev_index >= static_cast<int>(glucose_devices.size())) {
                             std::cerr << "\nInvalid device number\n";
                             return false;
                         }
@@ -1255,9 +1262,10 @@ Read measurements from glucose meter device \n\
     }
 }
 
-int main(int argc, const char *argv[]) {
-    if (!parse_options(argv)) {
-        return EXIT_FAILURE;
+int main(const int argc, const char *argv[]) {
+
+    if (!parse_options(argc, argv)) {
+        return EXIT_SUCCESS;
     }
 
     try {
@@ -1592,6 +1600,7 @@ int main(int argc, const char *argv[]) {
             try {
                 auto return_message = connect_method_proxy->call(connect_call, 5000);
             } catch ([[maybe_unused]] const DBus::Error &e) {
+                clean_up_connected_and_services_resolved();
                 std::cout << "Device connection failure. Is device turned on?" << std::endl;
                 return EXIT_FAILURE;
             }
@@ -1800,6 +1809,7 @@ int main(int argc, const char *argv[]) {
                 std::cout << "Sent request to device.\n";
             }
         } catch (const DBus::Error &e) {
+            clean_up_connected_and_services_resolved();
             std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: " << e.name()
                     << " - " << e.message() << std::endl;
 
@@ -1825,6 +1835,8 @@ int main(int argc, const char *argv[]) {
                 std::cout << "Elapsed (fractional sec): " << sec.count() << " s\n";
             }
         } else {
+            clean_up_connected_and_services_resolved();
+
             std::cerr << "RACP write not completed.\n";
             std::cerr << "Read " << measurements.size() << " measurements" << std::endl;
             std::cerr << "Try to reconnect the device\n";
@@ -1877,6 +1889,7 @@ int main(int argc, const char *argv[]) {
                 std::cout << "Sent glucose measurement StopNotify to device.\n";
             }
         } catch (const DBus::Error &e) {
+            clean_up_connected_and_services_resolved();
             std::cerr << "glucose measurement StopNotify failed: " << e.name() << " - " << e.message() << std::endl;
         }
 
