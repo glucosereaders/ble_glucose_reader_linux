@@ -211,7 +211,6 @@ namespace {
         bool first = true;
 
         for (auto &[date, time, value, meal_ctx]: measurements | std::views::values) {
-
             if (!first) {
                 if (output_file_format == JSON) {
                     outFile << ',';
@@ -256,6 +255,8 @@ namespace {
 
 
     float convert_med_float_16(const uint8_t hi, const uint8_t lo, const int add_to_exp) {
+
+
         const auto exp = hi >> 7 == 1 ? -((static_cast<uint8_t>(~hi) >> 4) + 1) : hi >> 4;
         const auto mantissa = lo | ((hi & 0x0f) << 8);
 
@@ -264,17 +265,82 @@ namespace {
         return value;
     }
 
+    float medfloat16ToFloat(uint8_t lsb, uint8_t msb, const int add_to_exp) {
+        // Combine little-endian octets (byte 0 = LSB, byte 1 = MSB)
+        uint16_t raw = static_cast<uint16_t>(lsb) | (static_cast<uint16_t>(msb) << 8);
 
-    std::tuple<std::uint16_t, Measurement> get_measurement(const std::vector<uint8_t> &value) {
+        // Handle IEEE 11073-20601 special values
+        switch (raw) {
+            case 0x07FE: // +INFINITY
+                return std::numeric_limits<float>::infinity();
+            case 0x0802: // -INFINITY
+                return -std::numeric_limits<float>::infinity();
+            case 0x07FF: // NaN (Not a Number)
+            case 0x0800: // NRes (Not at this Resolution)
+            case 0x0801: // Reserved for future use
+                return std::numeric_limits<float>::quiet_NaN();
+            default:
+                break;
+        }
+
+        // Extract 4-bit signed exponent (bits 15..12) using two's complement
+        auto exponent = static_cast<int8_t>((raw >> 12) & 0x0F);
+        if (exponent >= 0x08) {
+            exponent -= 0x10;
+        }
+
+        // Extract 12-bit signed mantissa (bits 11..0) using two's complement
+        auto mantissa = static_cast<int16_t>(raw & 0x0FFF);
+        if (mantissa >= 0x0800) {
+            mantissa -= 0x1000;
+        }
+
+        // Calculate value: mantissa * 10^exponent
+        return static_cast<float>(mantissa) * std::pow(10.0f, static_cast<float>(exponent + add_to_exp));
+    }
+
+
+    std::optional<std::tuple<std::uint16_t, Measurement> > get_measurement(const std::vector<uint8_t> &value) {
+        if (value.empty())
+            return std::nullopt;
+
+        // Minimum size of value array
+        auto min_size = 10;
+
+        // Check flags
         const auto flags = value[0];
         const bool time_offset_field_present = (flags & (1 << 0)) != 0;
-        const bool glucose_concentration_and_type_sample_location_present = (flags & (1 << 1)) != 0;
-        const bool glucose_concentration_in_units_of_mol_per_l = (flags & (1 << 2)) != 0;
-        //bool sensor_status_annunciation_field_present = ((flags & (1 << 3)) != 0);
-        //bool record_includes_context_information = ((flags & (1 << 4)) != 0);
 
+        // Reassess minimum size of value array
+        if (time_offset_field_present) {
+            min_size += 2;
+        }
+
+        const bool glucose_concentration_and_type_sample_location_present = (flags & (1 << 1)) != 0;
+
+        // Reassess minimum size of value array
+        if (glucose_concentration_and_type_sample_location_present) {
+            min_size += 3;
+        }
+
+        const bool glucose_concentration_in_units_of_mol_per_l = (flags & (1 << 2)) != 0;
+        const bool sensor_status_annunciation_field_present = ((flags & (1 << 3)) != 0);
+        const bool record_includes_context_information = ((flags & (1 << 4)) != 0);
+
+        // Reassess minimum size of value array
+        if (sensor_status_annunciation_field_present) {
+            min_size += 2;
+        }
+
+        // Validate minimum size of value array
+        if (value.size() < min_size)
+            return std::nullopt;
+
+        // Read sequence number
         auto seq_no = static_cast<std::uint16_t>(value[1] | (value[2] << 8));
 
+
+        // Read base time
         const auto year = static_cast<std::uint16_t>(value[3] | (value[4] << 8));
         const auto month = static_cast<std::uint8_t>(value[5]);
         const auto day = static_cast<std::uint8_t>(value[6]);
@@ -287,73 +353,66 @@ namespace {
             std::chrono::hours(hour) + std::chrono::minutes(minute) + std::chrono::seconds(second)
         };
 
+        // Read time offset, if exists
         auto time_offset = 0;
         if (time_offset_field_present) {
             time_offset = static_cast<std::int16_t>(value[10] | (value[11] << 8));
-            //std::cout << "[DBUS message] -> Time offset: " << time_offset << "\n";
         }
 
-        if (time_offset < 0) {
-            if (debug_messages) {
-                std::cout << "time_offset is negative: " << time_offset << "\n";
-            }
-        }
-
+        // Convert base time
         const auto tp = std::chrono::sys_days(ymd) + hms.to_duration() + std::chrono::minutes(time_offset);
         const auto dp = floor<std::chrono::days>(tp);
         const std::chrono::year_month_day new_ymd{dp};
         const std::chrono::hh_mm_ss new_tod{tp - dp};
 
 
-        // base units conversion
-
+        // Base units conversion - define exponent increment for internal unit representation to output unit
         auto inc_exp = 3; // convert from mol/L to mmol/L
         if (!glucose_concentration_in_units_of_mol_per_l) {
             inc_exp = 5; // convert from kg/L to mg/dl
         }
 
+        // No point in returning if glucose concentration is not present
         if (!glucose_concentration_and_type_sample_location_present) {
-            if (debug_messages) {
-                std::cout << "glucose_concentration_and_type_sample_location_present is false\n";
-            }
+            return std::nullopt;
         }
 
+        // Read measured value, converting from medfloat16
         float measured_value = time_offset_field_present
-                                   ? convert_med_float_16(value[13], value[12], inc_exp)
-                                   : convert_med_float_16(value[11], value[10], inc_exp);
+                                   ? medfloat16ToFloat(value[12], value[13], inc_exp)
+                                   : medfloat16ToFloat(value[10], value[11], inc_exp);
+
+        if (!std::isfinite(measured_value)) {
+            return std::nullopt;
+        }
 
         // convert from mg/dL to mmol/L
         if (!glucose_concentration_in_units_of_mol_per_l) {
             measured_value /= 18.016f;
         }
 
-        //std::cout << "Measured value: " << measured_value << "\n";
 
-        // if (glucose_concentration_and_type_sample_location_present) {
-        //     auto type_sample_location = time_offset_field_present ? value[14] : value[12];
-        //     auto type = type_sample_location >> 4;
-        //     auto sample_location = type_sample_location & 0x0F;
-        //     //std::cout << "-> Type: " << type << "\n";
-        //     //std::cout << "-> Sample location: " << sample_location << "\n";
-        // }
+        // Read type and sample location
+        auto type_sample_location = time_offset_field_present ? value[14] : value[12];
+        auto type = type_sample_location >> 4;
+        auto sample_location = type_sample_location & 0x0F;
 
-        //std::cout << "Unit is mol/L: " << std::boolalpha << glucose_concentration_in_units_of_mol_per_l << std::noboolalpha
-        //            << '\n';
+        // Read sensor status annunciation
+        if (sensor_status_annunciation_field_present) {
+            auto sensor_status_annunciation = time_offset_field_present
+                                                  ? (value[15] | (value[16] << 8))
+                                                  : (value[13] | (value[14] << 8));
+        }
 
+        Measurement measurement{.date = new_ymd, .time = new_tod, .value = measured_value};
 
-        Measurement measurement{};
-
-        measurement.date = new_ymd;
-        measurement.time = new_tod;
-        measurement.value = measured_value;
-
-        auto tuple = std::make_tuple(seq_no, measurement);
-        return tuple;
+        return std::make_tuple(seq_no, measurement);
     }
 
 
     GlucoseDevice create_device_from_properties(
-        const std::map<std::string, std::map<std::string, DBus::Variant> >::mapped_type &props, const bool active_device) {
+        const std::map<std::string, std::map<std::string, DBus::Variant> >::mapped_type &props,
+        const bool active_device) {
         auto device = GlucoseDevice{};
         device.address = props.at("Address").to_string();
         device.address_type = props.at("AddressType").to_string();
@@ -411,7 +470,10 @@ Read measurements from glucose meter device \n\
 
 
     bool parse_options(const char **argv) {
-        argh::parser cmdl({"-h", "--help", "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-d", "--debug", "-o", "--output"});
+        argh::parser cmdl({
+            "-h", "--help", "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-d", "--debug", "-o",
+            "--output"
+        });
         cmdl.parse(argv);
 
         const std::filesystem::path fullPath = cmdl[0];
@@ -482,657 +544,702 @@ Read measurements from glucose meter device \n\
 
         return true;
     }
-}
 
 
-static void on_properties_adv_flags_changed_when_scanning(const std::vector<uint8_t> &new_flags,
-                                                          const DBus::Path &path) {
-    if (new_flags.empty()) {
-        return;
-    }
-
-    if (debug_messages) {
-        std::cout << "on_properties_adv_flags_changed_when_scanning: path = " << path << "\n";
-        std::cout << "on_properties_adv_flags_changed_when_scanning: flags = " << std::hex << std::setw(2) <<
-                std::setfill('0')
-                << static_cast<unsigned int>(new_flags[0]) << std::dec << std::endl;
-    }
-
-    {
-        std::scoped_lock lock(devices_vector_mutex);
-        const auto it = std::ranges::find_if(glucose_devices,
-                                             [&](const GlucoseDevice &d) { return d.path == path; });
-
-        if (it != glucose_devices.end()) {
-            const bool discoverable = new_flags[0] & 0x01 || new_flags[0] & 0x02;
-            it->discoverable = discoverable;
+    void on_properties_adv_flags_changed_when_scanning(const std::vector<uint8_t> &new_flags,
+                                                       const DBus::Path &path) {
+        if (new_flags.empty()) {
+            return;
         }
-    }
-}
 
-
-static void on_properties_rssi_changed_when_scanning(const int16_t rssi, const DBus::Path &path) {
-    if (debug_messages) {
-        std::cout << "on_properties_rssi_changed_when_scanning: path = " << path << ", rssi = " << rssi << "\n";
-    }
-
-    {
-        std::scoped_lock lock(devices_vector_mutex);
-        const auto it = std::ranges::find_if(glucose_devices,
-                                             [&](const GlucoseDevice &d) { return d.path == path; });
-
-        if (it != glucose_devices.end()) {
-            it->active = true;
+        if (debug_messages) {
+            std::cout << "on_properties_adv_flags_changed_when_scanning: path = " << path << "\n";
+            std::cout << "on_properties_adv_flags_changed_when_scanning: flags = " << std::hex << std::setw(2) <<
+                    std::setfill('0')
+                    << static_cast<unsigned int>(new_flags[0]) << std::dec << std::endl;
         }
-    }
-}
 
-static void on_connected_changed_when_connecting(const bool connected, const DBus::Path &path) {
-    if (debug_messages) {
-        std::cout << "on_properties_changed_when_connecting: path = " << path << "\n";
-        std::cout << "on_properties_changed_when_connecting: connected = " << std::boolalpha << connected <<
-                std::noboolalpha << "\n";
-    }
-
-    if (selected_device.path == path) {
         {
-            std::lock_guard lock(connect_mutex);
-            selected_device.connected = connected;
+            std::scoped_lock lock(devices_vector_mutex);
+            const auto it = std::ranges::find_if(glucose_devices,
+                                                 [&](const GlucoseDevice &d) { return d.path == path; });
+
+            if (it != glucose_devices.end()) {
+                const bool discoverable = new_flags[0] & 0x01 || new_flags[0] & 0x02;
+                it->discoverable = discoverable;
+            }
         }
-        connect_cv.notify_all();
-    } else {
+    }
+
+
+    void on_properties_rssi_changed_when_scanning(const int16_t rssi, const DBus::Path &path) {
         if (debug_messages) {
-            std::cout << "WTF" << '\n';
+            std::cout << "on_properties_rssi_changed_when_scanning: path = " << path << ", rssi = " << rssi << "\n";
         }
-    }
-}
 
-
-static void on_services_resolved_changed_when_connecting(const bool resolved, const DBus::Path &path) {
-    if (debug_messages) {
-        std::cout << "on_services_resolved_changed_when_connecting: path = " << path << "\n";
-        std::cout << "on_services_resolved_changed_when_connecting: resolved = " << std::boolalpha << resolved <<
-                std::noboolalpha << "\n";
-    }
-
-    if (selected_device.path == path) {
         {
-            std::lock_guard lock(connect_mutex);
-            selected_device.services_resolved = resolved;
+            std::scoped_lock lock(devices_vector_mutex);
+            const auto it = std::ranges::find_if(glucose_devices,
+                                                 [&](const GlucoseDevice &d) { return d.path == path; });
+
+            if (it != glucose_devices.end()) {
+                it->active = true;
+            }
         }
-        connect_cv.notify_all();
-    } else {
+    }
+
+    void on_connected_changed_when_connecting(const bool connected, const DBus::Path &path) {
         if (debug_messages) {
-            std::cout << "WTF" << '\n';
+            std::cout << "on_properties_changed_when_connecting: path = " << path << "\n";
+            std::cout << "on_properties_changed_when_connecting: connected = " << std::boolalpha << connected <<
+                    std::noboolalpha << "\n";
+        }
+
+        if (selected_device.path == path) {
+            {
+                std::lock_guard lock(connect_mutex);
+                selected_device.connected = connected;
+            }
+            connect_cv.notify_all();
+        } else {
+            if (debug_messages) {
+                std::cout << "WTF" << '\n';
+            }
         }
     }
-}
 
 
-static void on_properties_changed_when_pairing(const std::string &interface,
-                                               PropertyMap changed_props,
-                                               [[maybe_unused]] const std::vector<std::string> &invalidated_props,
-                                               const DBus::Path &path) {
-    if (debug_messages) {
-        std::cout << "on_properties_changed_during_pairing: path = " << path << "\n";
-    }
-    for (const auto &key: std::views::keys(changed_props)) {
+    void on_services_resolved_changed_when_connecting(const bool resolved, const DBus::Path &path) {
         if (debug_messages) {
-            std::cout << "Key: " << key << '\n';
+            std::cout << "on_services_resolved_changed_when_connecting: path = " << path << "\n";
+            std::cout << "on_services_resolved_changed_when_connecting: resolved = " << std::boolalpha << resolved <<
+                    std::noboolalpha << "\n";
+        }
+
+        if (selected_device.path == path) {
+            {
+                std::lock_guard lock(connect_mutex);
+                selected_device.services_resolved = resolved;
+            }
+            connect_cv.notify_all();
+        } else {
+            if (debug_messages) {
+                std::cout << "WTF" << '\n';
+            }
         }
     }
 
-    if (interface == "org.bluez.Device1") {
-        if (changed_props.contains("Paired")) {
-            const bool paired = changed_props.at("Paired").to_bool();
+
+    void on_properties_changed_when_pairing(const std::string &interface,
+                                            PropertyMap changed_props,
+                                            [[maybe_unused]] const std::vector<std::string> &invalidated_props,
+                                            const DBus::Path &path) {
+        if (debug_messages) {
+            std::cout << "on_properties_changed_during_pairing: path = " << path << "\n";
+        }
+        for (const auto &key: std::views::keys(changed_props)) {
             if (debug_messages) {
-                std::cout << "on_properties_changed_during_pairing() -> Device paired: " << std::boolalpha << paired <<
-                        std::noboolalpha << "\n";
+                std::cout << "Key: " << key << '\n';
             }
-            selected_device.paired = paired;
         }
 
-        if (changed_props.contains("Bonded")) {
-            const bool bonded = changed_props.at("Bonded").to_bool();
-            if (debug_messages) {
-                std::cout << "on_properties_changed_during_pairing() -> Device bonded: " << std::boolalpha << bonded <<
-                        std::noboolalpha << "\n";
+        if (interface == "org.bluez.Device1") {
+            if (changed_props.contains("Paired")) {
+                const bool paired = changed_props.at("Paired").to_bool();
+                if (debug_messages) {
+                    std::cout << "on_properties_changed_during_pairing() -> Device paired: " << std::boolalpha << paired
+                            <<
+                            std::noboolalpha << "\n";
+                }
+                selected_device.paired = paired;
             }
-            selected_device.bonded = bonded;
-        }
 
-        if (changed_props.contains("Connected")) {
-            const bool connected = changed_props.at("Connected").to_bool();
-            if (debug_messages) {
-                std::cout << "on_properties_changed_during_pairing() -> Device Connected: " << std::boolalpha <<
-                        connected
-                        << std::noboolalpha << "\n";
+            if (changed_props.contains("Bonded")) {
+                const bool bonded = changed_props.at("Bonded").to_bool();
+                if (debug_messages) {
+                    std::cout << "on_properties_changed_during_pairing() -> Device bonded: " << std::boolalpha << bonded
+                            <<
+                            std::noboolalpha << "\n";
+                }
+                selected_device.bonded = bonded;
             }
-            selected_device.connected = connected;
-        }
 
-        if (changed_props.contains("ServicesResolved")) {
-            const bool resolved = changed_props.at("ServicesResolved").to_bool();
-            if (debug_messages) {
-                std::cout << "on_properties_changed_during_pairing() -> Services Resolved:" << std::boolalpha <<
-                        resolved <<
-                        std::noboolalpha << "\n";
+            if (changed_props.contains("Connected")) {
+                const bool connected = changed_props.at("Connected").to_bool();
+                if (debug_messages) {
+                    std::cout << "on_properties_changed_during_pairing() -> Device Connected: " << std::boolalpha <<
+                            connected
+                            << std::noboolalpha << "\n";
+                }
+                selected_device.connected = connected;
             }
-            selected_device.services_resolved = resolved;
+
+            if (changed_props.contains("ServicesResolved")) {
+                const bool resolved = changed_props.at("ServicesResolved").to_bool();
+                if (debug_messages) {
+                    std::cout << "on_properties_changed_during_pairing() -> Services Resolved:" << std::boolalpha <<
+                            resolved <<
+                            std::noboolalpha << "\n";
+                }
+                selected_device.services_resolved = resolved;
+            }
         }
     }
-}
 
 
-static void on_properties_changed_for_glucose_measurement(const std::string &interface,
-                                                          PropertyMap changed_props,
-                                                          [[maybe_unused]] const std::vector<std::string> &
-                                                          invalidated_props,
-                                                          [[maybe_unused]] const DBus::Path &sender_path) {
-    //std::cout << "on_properties_changed_for_glucose_measurement: " << "\n";
-    //std::cout << " -> PropertiesChanged: " << interface << "\n";
+    void on_properties_changed_for_glucose_measurement(const std::string &interface,
+                                                       PropertyMap changed_props,
+                                                       [[maybe_unused]] const std::vector<std::string> &
+                                                       invalidated_props,
+                                                       [[maybe_unused]] const DBus::Path &sender_path) {
+        if (interface == "org.bluez.GattCharacteristic1") {
+            if (changed_props.contains("Notifying")) {
+                if (debug_messages) {
+                    std::cout << " -> Notifying: " << std::boolalpha << changed_props.at("Notifying").to_bool() <<
+                            std::noboolalpha << "\n";
+                }
+            }
+            if (changed_props.contains("Value")) {
+                const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
+                std::cout << "." << std::flush;
 
-    if (interface == "org.bluez.GattCharacteristic1") {
-        //std::cout << "[DBUS message] -> GattCharacteristic1 Props changed: " << changed_props.size() << "\n";
-        //std::cout << "Sender path: " << sender_path << "\n";
+                const auto measurement = get_measurement(value);
+
+                if (!measurement) {
+                    return;
+                }
+
+                // Update if measurement entry exists for key
+                if (auto [key, mval] = *measurement; measurements.contains(key)) {
+                    auto old_measurement = measurements[key];
+                    old_measurement.date = mval.date;
+                    old_measurement.time = mval.time;
+                    old_measurement.value = mval.value;
+                    measurements[key] = old_measurement;
+                } else {
+                    measurements.insert({key, mval});
+                }
+            }
+        }
+    }
+
+
+    void on_properties_changed_for_racp([[maybe_unused]] const std::string &interface,
+                                        PropertyMap changed_props,
+                                        [[maybe_unused]] const std::vector<std::string> &invalidated_props,
+                                        [[maybe_unused]] const DBus::Path &sender_path) {
+        if (debug_messages) {
+            std::cout << "\non_properties_changed_for_racp():\n";
+        }
+
+        if (interface != "org.bluez.GattCharacteristic1") {
+            if (debug_messages) {
+                std::cout << " -> Unexpected interface: " << interface << "\n";
+            }
+            return;
+        }
+
         if (changed_props.contains("Notifying")) {
             if (debug_messages) {
                 std::cout << " -> Notifying: " << std::boolalpha << changed_props.at("Notifying").to_bool() <<
-                        std::noboolalpha << "\n";
+                        std::noboolalpha
+                        << "\n";
             }
         }
+
         if (changed_props.contains("Value")) {
             const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
-            std::cout << "." << std::flush;
-            // std::cout << " -> Value: ";
-            // for (const auto i: value) {
-            //     std::cout << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(i) <<
-            //             std::dec << " ";
-            // }
-            // std::cout << "\n";
-            const auto measurement = get_measurement(value);
-            auto key = std::get<0>(measurement);
-            auto mval = std::get<1>(measurement);
-            // std::cout << "Measurement: key = " << std::get<0>(measurement) << "\n";
-            // std::cout << "Measurement: value = " << std::get<1>(measurement).value << "\n";
-            // std::cout << "Measurement: date = " << std::format("{:%d-%m-%Y}", std::get<1>(measurement).date) << "\n";
-            // std::cout << "Measurement: time = " << std::format("{:%H:%M:%S}", std::get<1>(measurement).time) << "\n";
 
-            // Update if measurement entry exists for key
-            if (measurements.contains(key)) {
-                auto old_measurement = measurements[key];
-                old_measurement.date = mval.date;
-                old_measurement.time = mval.time;
-                old_measurement.value = mval.value;
-                measurements[key] = old_measurement;
-            } else {
-                measurements.insert({key, mval});
-            }
-        }
-    }
-}
-
-
-static void on_properties_changed_for_racp([[maybe_unused]] const std::string &interface,
-                                           PropertyMap changed_props,
-                                           [[maybe_unused]] const std::vector<std::string> &invalidated_props,
-                                           [[maybe_unused]] const DBus::Path &sender_path) {
-    if (debug_messages) {
-        std::cout << "\non_properties_changed_for_racp():\n";
-    }
-    if (changed_props.contains("Notifying")) {
-        if (debug_messages) {
-            std::cout << " -> Notifying: " << std::boolalpha << changed_props.at("Notifying").to_bool() <<
-                    std::noboolalpha
-                    << "\n";
-        }
-    }
-    if (changed_props.contains("Value")) {
-        const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
-        if (debug_messages) {
-            std::cout << " -> Value: ";
-        }
-        for (const auto i: value) {
             if (debug_messages) {
-                std::cout << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(i) <<
-                        std::dec << " ";
-            }
-        }
-        std::cout << "\n";
-
-        if (value.size() != 4) {
-            std::cerr << "Invalid response size: " << value.size() << "\n";
-        } else {
-            if (value[0] != 0x06 || value[1] != 0x00 || value[2] != 0x01) {
-                std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase <<
-                        std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
+                std::cout << " -> Value: ";
             }
 
-            if (value[3] == 0x06) {
-                std::cout << "No records found on device\n";
-            }
-
-            if (value[3] == 0x08) {
-                std::cerr << "Retrieving records from device did not complete\n";
-            }
-        }
-
-
-        {
-            std::lock_guard lock(writing_mutex);
-            racp_writing_completed = true;
-        }
-
-        writing_cv.notify_one();
-    }
-}
-
-
-static void on_properties_changed_for_glucose_measurement_context([[maybe_unused]] const std::string &interface,
-                                                                  PropertyMap changed_props,
-                                                                  [[maybe_unused]] const std::vector<std::string> &
-                                                                  invalidated_props,
-                                                                  [[maybe_unused]] const DBus::Path &sender_path) {
-    //std::cout << "on_properties_changed_for_glucose_measurement_context: " << "\n";
-
-    if (changed_props.contains("Notifying")) {
-        if (debug_messages) {
-            std::cout << " -> Notifying: " << std::boolalpha << changed_props.at("Notifying").to_bool() <<
-                    std::noboolalpha
-                    << "\n";
-        }
-    }
-
-    if (changed_props.contains("Value")) {
-        // TODO:  handle optional flags correctly
-
-        const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
-        //std::cout << " -> Value: ";
-        // for (auto i: value) {
-        //     std::cout << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(i) <<
-        //             std::dec << " ";
-        // }
-        // std::cout << "\n";
-
-        const auto flags = value[0];
-        const bool has_meal = (flags & (1 << 1)) != 0;
-
-        // if (debug_messages) {
-        //     std::cout << "flags: " << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(
-        //         flags) << std::dec << "\n";
-        //     std::cout << "has_meal: " << std::boolalpha << has_meal << std::noboolalpha << "\n";
-        // }
-        auto seqno = static_cast<std::uint16_t>(value[1] | (value[2] << 8));
-
-        if (has_meal) {
-            const auto ctx = value[3];
-
-            // std::cout << "flags: " << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(
-            //     flags) << std::dec << "\n";
-            // std::cout << "seqno: " << seqno << "\n";
-            // std::cout << "ctx: " << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(ctx)
-            //         << std::dec << "\n";
-
-            // Update if measurement entry exists for key
-            if (measurements.contains(seqno)) {
-                auto old_measurement = measurements[seqno];
-                old_measurement.meal_ctx = ctx;
-                measurements[seqno] = old_measurement;
-            } else {
-                Measurement mval{.meal_ctx = ctx};
-                measurements.insert({seqno, mval});
-            }
-        }
-    }
-}
-
-
-static void add_glucose_device(const DBus::Path &path, const InterfaceMap &interfaces, const bool active_device) {
-    if (interfaces.contains("org.bluez.Device1")) {
-        if (const auto &props = interfaces.at("org.bluez.Device1"); props.contains("UUIDs")) {
-            for (DBus::Variant uuids = props.at("UUIDs"); const auto &uuid: uuids.to_vector<std::string>()) {
-                if (uuid == GLUCOSE_SERVICE_UUID) {
-                    //std::cout << "Found device: " << path << '\n';
-                    // for (const auto &[key, value]: props) {
-                    //     std::cout << "Key: " << key << '\n';
-                    // }
-
-
-                    // check to see if the device is already discovered
-                    bool not_found;
-                    {
-                        std::vector<GlucoseDevice>::iterator it;
-                        std::scoped_lock lock(devices_vector_mutex);
-                        it = std::ranges::find_if(glucose_devices,
-                                                  [&](const GlucoseDevice &d) { return d.path == path; });
-                        not_found = it == glucose_devices.end();
-                    }
-
-                    if (not_found) {
-                        if (debug_messages) {
-                            std::cout << "Registering new device: " << path << '\n';
-                        }
-                        GlucoseDevice device = create_device_from_properties(props, active_device);
-                        device.path = path;
-
-
-                        // Add listener for updates to AdvertisingFlags
-                        if (debug_messages) {
-                            std::cout << "Adding PropertiesChanged listener for AdvertisingFlags" << '\n';
-                        }
-                        const auto device_op = system_bus_connection->create_object_proxy("org.bluez", path);
-                        const auto adv_flags_pp = device_op->create_property<std::vector<uint8_t> >(
-                            "org.bluez.Device1",
-                            "AdvertisingFlags"
-                        );
-                        const auto adv_flags_connection = adv_flags_pp->signal_property_changed().connect(
-                            sigc::bind(sigc::ptr_fun(&on_properties_adv_flags_changed_when_scanning), path));
-
-                        device.op = device_op;
-                        device.adv_flags_pp = adv_flags_pp;
-                        device.adv_flags_pp_conn = adv_flags_connection;
-
-                        // Add listener for updates to RSSI
-                        if (debug_messages) {
-                            std::cout << "Adding PropertiesChanged listener for RSSI" << '\n';
-                        }
-                        const auto rssi_pp = device.op->create_property<int16_t>(
-                            "org.bluez.Device1",
-                            "RSSI"
-                        );
-                        const auto rssi_connection = rssi_pp->signal_property_changed().connect(
-                            sigc::bind(sigc::ptr_fun(&on_properties_rssi_changed_when_scanning), path));
-
-                        device.rssi_pp = rssi_pp;
-                        device.rssi_pp_conn = rssi_connection;
-
-                        {
-                            std::scoped_lock lock(devices_vector_mutex);
-                            glucose_devices.push_back(device);
-                        }
-                    } else {
-                        std::cerr << "Invalid state: Bug? Need to update device" << std::endl;
-                    }
+            for (const auto i: value) {
+                if (debug_messages) {
+                    std::cout << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(i)
+                            <<
+                            std::dec << " ";
                 }
             }
-        }
-    }
-}
 
-
-static void on_interfaces_added(const DBus::Path &path, const InterfaceMap &interfaces) {
-    if (debug_messages) {
-        std::cout << "on_interfaces_added: path = " << path << "\n";
-    }
-    add_glucose_device(path, interfaces, true);
-}
-
-
-static std::uint32_t get_passkey() {
-    std::cout << "Enter passkey (6 digits): " << std::flush;
-
-    pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
-
-    // Wait up to 15000 ms (15 seconds) for input to be available
-
-    if (const int ret = poll(&pfd, 1, user_input_timeout_ms); ret > 0 && pfd.revents & POLLIN) {
-        if (std::string passkey; std::getline(std::cin, passkey)) {
-            try {
-                const auto ret_pk = static_cast<std::uint32_t>(std::stoul(passkey));
-                return ret_pk;
-            } catch ([[maybe_unused]] const std::exception &e) {
-                std::cerr << "Invalid input for passkey\n";
+            if (debug_messages) {
+                std::cout << "\n";
             }
-        } else {
-            std::cerr << "getline error" << '\n';
-        }
-    } else if (ret == 0) {
-        std::cout << "\nNo passkey entered in time\n";
-        pairing_timed_out = true;
-        throw DBus::Error("org.bluez.Error.Rejected", "timed out");
-    } else {
-        std::cerr << "Error waiting for passkey input\n";
-    }
 
-    throw DBus::Error("org.bluez.Error.Rejected", "error");
-}
+            if (value.size() != 4) {
+                std::cerr << "Invalid response size: " << value.size() << "\n";
+            } else {
+                if (value[0] != 0x06 || value[1] != 0x00 || value[2] != 0x01) {
+                    std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase <<
+                            std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
+                    return;
+                }
 
+                if (value[3] == 0x06) {
+                    std::cout << "No records found on device\n";
+                }
 
-static std::uint32_t on_request_passkey(const DBus::Path &device) {
-    if (debug_messages) {
-        std::cout << "Received request for pass key for device: " << device << "\n";
-    }
+                if (value[3] == 0x08) {
+                    std::cerr << "Retrieving records from device did not complete\n";
+                }
 
-    return get_passkey();
-}
-
-/*
-void on_request_confirmation(DBus::Path device, uint32_t passkey) {
-    std::cout << "Confirming passkey " << passkey << " for device: " << device << "\n";
-}
-
-void on_authorize_service(DBus::Path device, std::string uuid) {
-    std::cout << "Authorizing service " << uuid << " for device: " << device << "\n";
-}
-*/
-
-static void find_managed_glucose_devices(ManagedObjectsMap result) {
-    for (auto &[path, interfaces]: result) {
-        add_glucose_device(path, interfaces, false);
-    }
-}
-
-static void list_devices() {
-    {
-        int count = 1;
-        std::scoped_lock lock(devices_vector_mutex);
-        for (const auto &device: glucose_devices) {
-            std::cout << "[" << count << "] " << device.name << "\n";
-            count++;
-        }
-    }
-}
-
-static bool get_selection() {
-    std::cout << "Enter device number: " << std::flush;
-
-    pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
-
-
-    // Wait up to 15000 ms (15 seconds) for input to be available
-    const int ret = poll(&pfd, 1, user_input_timeout_ms);
-
-    if (ret > 0 && pfd.revents & POLLIN) {
-        if (std::string dev_number; std::getline(std::cin, dev_number)) {
-            try {
                 {
-                    std::scoped_lock lock(devices_vector_mutex);
-                    const int dev_index = std::stoi(dev_number) - 1;
-                    if (dev_index < 0 || dev_index >= glucose_devices.size()) {
-                        std::cerr << "\nInvalid device number\n";
-                        return false;
-                    }
-                    if (debug_messages) {
-                        std::cout << std::format("\nSelected: {}\n", glucose_devices[dev_index].name);
-                    }
-                    selected_device = glucose_devices[dev_index];
+                    std::lock_guard lock(writing_mutex);
+                    racp_writing_completed = true;
                 }
-                return true;
-            } catch (const std::exception &e) {
-                std::cerr << "\nInvalid number format: " << e.what() << "\n";
-                return false;
+
+                writing_cv.notify_one();
             }
         }
-        std::cout << "\ngetline error" << '\n';
-        return false;
-    }
-    if (ret == 0) {
-        std::cout << "\nNo device number entered in time\n";
-        pairing_timed_out = true;
-        return false;
     }
 
-    std::cout << "\nUnknown error waiting for passkey input\n";
 
-    return false;
-}
+    void on_properties_changed_for_glucose_measurement_context([[maybe_unused]] const std::string &interface,
+                                                               PropertyMap changed_props,
+                                                               [[maybe_unused]] const std::vector<std::string> &
+                                                               invalidated_props,
+                                                               [[maybe_unused]] const DBus::Path &sender_path) {
 
-
-static Characteristic get_characteristic(const std::string &path, const PropertyMap &props) {
-
-    Characteristic characteristic{.path = path};
-
-    // Bind variant by const reference, then make a lightweight non-const copy
-    for (const auto &[key, const_variant]: props) {
-        DBus::Variant variant = const_variant;
-
-        try {
-            if (key == "UUID") {
-                characteristic.uuid = variant.to_string();
-            } else if (key == "Notifying") {
-                characteristic.notifying = variant.to_bool();
-            } else if (key == "WriteAcquired") {
-                characteristic.write_acquired = variant.to_bool();
-            } else if (key == "NotifyAcquired") {
-                characteristic.notify_acquired = variant.to_bool();
-            } else if (key == "Flags") {
-                for (auto flags = variant.to_vector<std::string>(); const auto &flag: flags) {
-                    if (flag == "read") {
-                        characteristic.flag_read = true;
-                    } else if (flag == "write") {
-                        characteristic.flag_write = true;
-                    } else if (flag == "notify") {
-                        characteristic.flag_notify = true;
-                    } else if (flag == "indicate") {
-                        characteristic.flag_indicate = true;
-                    }
-                }
-            }
-        } catch (const std::exception &e) {
-            std::cout << "<Error unpacking: " << e.what() << ">";
-        }
-    }
-
-    return characteristic;
-}
-
-
-static void check_gatt_services(const std::string &device_path, const ManagedObjectsMap &map) {
-    for (auto &[path, interfaces]: map) {
-        if (path.rfind(device_path + "/", 0) != 0) {
-            continue;
-        }
-
-        if (auto service_it = interfaces.find("org.bluez.GattService1"); service_it != interfaces.end()) {
-            const PropertyMap &property_map = service_it->second;
-
+        if (interface != "org.bluez.GattCharacteristic1") {
             if (debug_messages) {
-                const bool primary = property_map.at("Primary").to_bool();
+                std::cout << " -> Unexpected interface: " << interface << "\n";
+            }
+            return;
+        }
 
-                std::cout << "Found Service at: " << path << "\n"
-                        << "  UUID:    " << property_map.at("UUID").to_string() << "\n"
-                        << "  Primary: " << (primary ? "true" : "false") << "\n";
+        if (changed_props.contains("Notifying")) {
+            if (debug_messages) {
+                std::cout << " -> Notifying: " << std::boolalpha << changed_props.at("Notifying").to_bool() <<
+                        std::noboolalpha
+                        << "\n";
+            }
+        }
+
+        if (changed_props.contains("Value")) {
+            const std::vector<uint8_t> value = changed_props.at("Value").to_vector<uint8_t>();
+
+            if (value.empty()) {
+                return;
             }
 
-            if (std::string uuid = property_map.at("UUID").to_string(); uuid == GLUCOSE_SERVICE_UUID) {
-                // std::cout << "Glucose service found at path: " << path << "\n";
-                auto service_path = path;
+            auto min_size = 3;
 
-                for (auto &[cpath, cinterfaces]: map) {
-                    if (cpath.rfind(service_path + "/", 0) != 0) {
-                        continue;
-                    }
-                    if (auto characteristic_it = cinterfaces.find("org.bluez.GattCharacteristic1");
-                        characteristic_it != cinterfaces.end()) {
-                        const PropertyMap &characteristic_property_map = characteristic_it->second;
-                        std::string characteristic_uuid = characteristic_property_map.at("UUID").to_string();
-                        // std::cout << "Found Characteristic at: " << path << "\n" << "  UUID:    " << uuid << "\n";
-                        // print_characteristic_properties(property_map);
-                        if (characteristic_uuid == RECORD_ACCESS_CONTROL_POINT_CHARACTERISTIC_UUID) {
-                            racp_characteristic = get_characteristic(cpath, characteristic_property_map);
+            const auto flags = value[0];
+            const bool has_carbohydrate = (flags & (1 << 0)) != 0;
+            const bool has_meal = (flags & (1 << 1)) != 0;
+            const bool has_tester_health = (flags & (1 << 2)) != 0;
+            const bool has_exercise = (flags & (1 << 3)) != 0;
+            const bool has_medication = (flags & (1 << 4)) != 0;
+            const bool has_hba1c = (flags & (1 << 6)) != 0;
+            const bool has_extended_flags = (flags & (1 << 7)) != 0;
+
+            if (has_carbohydrate) {
+                min_size += 3;
+            }
+
+            if (has_meal) {
+                min_size += 1;
+            }
+
+            if (has_tester_health) {
+                min_size += 1;
+            }
+
+            if (has_exercise) {
+                min_size += 3;
+            }
+
+            if (has_medication) {
+                min_size += 3;
+            }
+
+            if (has_hba1c) {
+                min_size += 2;
+            }
+
+            if (has_extended_flags) {
+                min_size += 1;
+            }
+
+            if (value.size() < min_size) {
+                std::cerr << "Invalid measurement context value size: " << value.size() << std::endl;
+                return;
+            }
+
+            auto seq_no = static_cast<std::uint16_t>(value[1] | (value[2] << 8));
+
+            if (has_meal) {
+                auto meal_ctx_index = 3;
+
+                if (has_extended_flags) {
+                    meal_ctx_index += 1;
+                }
+
+                if (has_carbohydrate) {
+                    meal_ctx_index += 3;
+                }
+
+                const auto ctx = value[meal_ctx_index];
+
+                // Update if measurement entry exists for key
+                if (measurements.contains(seq_no)) {
+                    auto old_measurement = measurements[seq_no];
+                    old_measurement.meal_ctx = ctx;
+                    measurements[seq_no] = old_measurement;
+                } else {
+                    Measurement mval{.meal_ctx = ctx};
+                    measurements.insert({seq_no, mval});
+                }
+            }
+        }
+    }
+
+
+    void add_glucose_device(const DBus::Path &path, const InterfaceMap &interfaces, const bool active_device) {
+        if (interfaces.contains("org.bluez.Device1")) {
+            if (const auto &props = interfaces.at("org.bluez.Device1"); props.contains("UUIDs")) {
+                for (DBus::Variant uuids = props.at("UUIDs"); const auto &uuid: uuids.to_vector<std::string>()) {
+                    if (uuid == GLUCOSE_SERVICE_UUID) {
+                        //std::cout << "Found device: " << path << '\n';
+                        // for (const auto &[key, value]: props) {
+                        //     std::cout << "Key: " << key << '\n';
+                        // }
+
+
+                        // check to see if the device is already discovered
+                        bool not_found;
+                        {
+                            std::vector<GlucoseDevice>::iterator it;
+                            std::scoped_lock lock(devices_vector_mutex);
+                            it = std::ranges::find_if(glucose_devices,
+                                                      [&](const GlucoseDevice &d) { return d.path == path; });
+                            not_found = it == glucose_devices.end();
                         }
-                        if (characteristic_uuid == GLUCOSE_MEASUREMENT_CHARACTERISTIC_UUID) {
-                            glucose_measurement_characteristic = get_characteristic(cpath, characteristic_property_map);
-                        }
-                        if (characteristic_uuid == GLUCOSE_MEASUREMENT_CONTEXT_CHARACTERISTIC_UUID) {
-                            glucose_measurement_context_characteristic = get_characteristic(
-                                cpath, characteristic_property_map);
+
+                        if (not_found) {
+                            if (debug_messages) {
+                                std::cout << "Registering new device: " << path << '\n';
+                            }
+                            GlucoseDevice device = create_device_from_properties(props, active_device);
+                            device.path = path;
+
+
+                            // Add listener for updates to AdvertisingFlags
+                            if (debug_messages) {
+                                std::cout << "Adding PropertiesChanged listener for AdvertisingFlags" << '\n';
+                            }
+                            const auto device_op = system_bus_connection->create_object_proxy("org.bluez", path);
+                            const auto adv_flags_pp = device_op->create_property<std::vector<uint8_t> >(
+                                "org.bluez.Device1",
+                                "AdvertisingFlags"
+                            );
+                            const auto adv_flags_connection = adv_flags_pp->signal_property_changed().connect(
+                                sigc::bind(sigc::ptr_fun(&on_properties_adv_flags_changed_when_scanning), path));
+
+                            device.op = device_op;
+                            device.adv_flags_pp = adv_flags_pp;
+                            device.adv_flags_pp_conn = adv_flags_connection;
+
+                            // Add listener for updates to RSSI
+                            if (debug_messages) {
+                                std::cout << "Adding PropertiesChanged listener for RSSI" << '\n';
+                            }
+                            const auto rssi_pp = device.op->create_property<int16_t>(
+                                "org.bluez.Device1",
+                                "RSSI"
+                            );
+                            const auto rssi_connection = rssi_pp->signal_property_changed().connect(
+                                sigc::bind(sigc::ptr_fun(&on_properties_rssi_changed_when_scanning), path));
+
+                            device.rssi_pp = rssi_pp;
+                            device.rssi_pp_conn = rssi_connection;
+
+                            {
+                                std::scoped_lock lock(devices_vector_mutex);
+                                glucose_devices.push_back(device);
+                            }
+                        } else {
+                            std::cerr << "Invalid state: Bug? Need to update device" << std::endl;
                         }
                     }
                 }
             }
         }
     }
-}
 
 
-static void init() {
-
-    // Create a dispatcher
-    dispatcher = DBus::StandaloneDispatcher::create();
-
-    if (debug_messages) {
-        std::cout << "Dispatcher created." << '\n';
+    void on_interfaces_added(const DBus::Path &path, const InterfaceMap &interfaces) {
+        if (debug_messages) {
+            std::cout << "on_interfaces_added: path = " << path << "\n";
+        }
+        add_glucose_device(path, interfaces, true);
     }
 
-    // Get connection to system bus
-    system_bus_connection = dispatcher->create_connection(DBus::BusType::SYSTEM);
-    if (debug_messages) {
-        std::cout << "Connected to system bus." << '\n';
+
+    std::uint32_t get_passkey() {
+        std::cout << "Enter passkey (6 digits): " << std::flush;
+
+        pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+
+        // Wait up to 15000 ms (15 seconds) for input to be available
+
+        if (const int ret = poll(&pfd, 1, user_input_timeout_ms); ret > 0 && pfd.revents & POLLIN) {
+            if (std::string passkey; std::getline(std::cin, passkey)) {
+                try {
+                    const auto ret_pk = static_cast<std::uint32_t>(std::stoul(passkey));
+                    return ret_pk;
+                } catch ([[maybe_unused]] const std::exception &e) {
+                    std::cerr << "Invalid input for passkey\n";
+                }
+            } else {
+                std::cerr << "getline error" << '\n';
+            }
+        } else if (ret == 0) {
+            std::cout << "\nNo passkey entered in time\n";
+            pairing_timed_out = true;
+            throw DBus::Error("org.bluez.Error.Rejected", "timed out");
+        } else {
+            std::cerr << "Error waiting for passkey input\n";
+        }
+
+        throw DBus::Error("org.bluez.Error.Rejected", "error");
     }
 
-    // Create proxy to BlueZ root path
-    bluez_root_op = system_bus_connection->create_object_proxy("org.bluez", "/");
-    if (debug_messages) {
-        std::cout << "Root object proxy created.\n";
+
+    std::uint32_t on_request_passkey(const DBus::Path &device) {
+        if (debug_messages) {
+            std::cout << "Received request for pass key for device: " << device << "\n";
+        }
+
+        return get_passkey();
     }
 
-    // Create proxy to adapter
-    adapter_op = system_bus_connection->create_object_proxy("org.bluez", "/org/bluez/hci0");
-    if (debug_messages) {
-        std::cout << "Adapter object proxy created.\n";
-    }
-}
-
-
-static void clean_up_pairing_listeners(const std::shared_ptr<DBus::Object> &pairing_agent,
-                                       const std::shared_ptr<DBus::ObjectProxy> &bluez_manager_op,
-                                       std::shared_ptr<DBus::SignalProxy<void(std::string,
-                                                                              std::map<std::string, DBus::Variant>,
-                                                                              std::vector<std::string>)> > device_props_signal,
-                                       sigc::connection properties_changed_conn) {
-
-    // Clean up properties changed callback
-    properties_changed_conn.disconnect();
-    device_props_signal.reset();
-
-    const auto un_register_mp = bluez_manager_op->create_method<void(DBus::Path)>(
-        "org.bluez.AgentManager1",
-        "UnregisterAgent");
-
-    // Unregister agent
-    try {
-        (*un_register_mp)(pairing_agent->path());
-    } catch ([[maybe_unused]] const DBus::Error &e) {
-        // silent ignore
+    /*
+    void on_request_confirmation(DBus::Path device, uint32_t passkey) {
+        std::cout << "Confirming passkey " << passkey << " for device: " << device << "\n";
     }
 
-    pairing_agent->unregister();
-
-    if (debug_messages) {
-        std::cout << "Unregistered pairing agent\n";
+    void on_authorize_service(DBus::Path device, std::string uuid) {
+        std::cout << "Authorizing service " << uuid << " for device: " << device << "\n";
     }
-}
+    */
 
-static void clean_up_connected_and_services_resolved() {
-    selected_device.connected_pp_conn.disconnect();
-    selected_device.connected_pp.reset();
-    selected_device.services_resolved_pp_conn.disconnect();
-    selected_device.services_resolved_pp.reset();
+    void find_managed_glucose_devices(ManagedObjectsMap result) {
+        for (auto &[path, interfaces]: result) {
+            add_glucose_device(path, interfaces, false);
+        }
+    }
+
+    void list_devices() {
+        {
+            int count = 1;
+            std::scoped_lock lock(devices_vector_mutex);
+            for (const auto &device: glucose_devices) {
+                std::cout << "[" << count << "] " << device.name << "\n";
+                count++;
+            }
+        }
+    }
+
+    bool get_selection() {
+        std::cout << "Enter device number: " << std::flush;
+
+        pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+
+
+        // Wait up to 15000 ms (15 seconds) for input to be available
+        const int ret = poll(&pfd, 1, user_input_timeout_ms);
+
+        if (ret > 0 && pfd.revents & POLLIN) {
+            if (std::string dev_number; std::getline(std::cin, dev_number)) {
+                try {
+                    {
+                        std::scoped_lock lock(devices_vector_mutex);
+                        const int dev_index = std::stoi(dev_number) - 1;
+                        if (dev_index < 0 || dev_index >= glucose_devices.size()) {
+                            std::cerr << "\nInvalid device number\n";
+                            return false;
+                        }
+                        if (debug_messages) {
+                            std::cout << std::format("\nSelected: {}\n", glucose_devices[dev_index].name);
+                        }
+                        selected_device = glucose_devices[dev_index];
+                    }
+                    return true;
+                } catch (const std::exception &e) {
+                    std::cerr << "\nInvalid number format: " << e.what() << "\n";
+                    return false;
+                }
+            }
+            std::cout << "\ngetline error" << '\n';
+            return false;
+        }
+        if (ret == 0) {
+            std::cout << "\nNo device number entered in time\n";
+            pairing_timed_out = true;
+            return false;
+        }
+
+        std::cout << "\nUnknown error waiting for passkey input\n";
+
+        return false;
+    }
+
+
+    Characteristic get_characteristic(const std::string &path, const PropertyMap &props) {
+        Characteristic characteristic{.path = path};
+
+        // Bind variant by const reference, then make a lightweight non-const copy
+        for (const auto &[key, const_variant]: props) {
+            DBus::Variant variant = const_variant;
+
+            try {
+                if (key == "UUID") {
+                    characteristic.uuid = variant.to_string();
+                } else if (key == "Notifying") {
+                    characteristic.notifying = variant.to_bool();
+                } else if (key == "WriteAcquired") {
+                    characteristic.write_acquired = variant.to_bool();
+                } else if (key == "NotifyAcquired") {
+                    characteristic.notify_acquired = variant.to_bool();
+                } else if (key == "Flags") {
+                    for (auto flags = variant.to_vector<std::string>(); const auto &flag: flags) {
+                        if (flag == "read") {
+                            characteristic.flag_read = true;
+                        } else if (flag == "write") {
+                            characteristic.flag_write = true;
+                        } else if (flag == "notify") {
+                            characteristic.flag_notify = true;
+                        } else if (flag == "indicate") {
+                            characteristic.flag_indicate = true;
+                        }
+                    }
+                }
+            } catch (const std::exception &e) {
+                std::cout << "<Error unpacking: " << e.what() << ">";
+            }
+        }
+
+        return characteristic;
+    }
+
+
+    void check_gatt_services(const std::string &device_path, const ManagedObjectsMap &map) {
+        for (auto &[path, interfaces]: map) {
+            if (path.rfind(device_path + "/", 0) != 0) {
+                continue;
+            }
+
+            if (auto service_it = interfaces.find("org.bluez.GattService1"); service_it != interfaces.end()) {
+                const PropertyMap &property_map = service_it->second;
+
+                if (debug_messages) {
+                    const bool primary = property_map.at("Primary").to_bool();
+
+                    std::cout << "Found Service at: " << path << "\n"
+                            << "  UUID:    " << property_map.at("UUID").to_string() << "\n"
+                            << "  Primary: " << (primary ? "true" : "false") << "\n";
+                }
+
+                if (std::string uuid = property_map.at("UUID").to_string(); uuid == GLUCOSE_SERVICE_UUID) {
+                    // std::cout << "Glucose service found at path: " << path << "\n";
+                    auto service_path = path;
+
+                    for (auto &[cpath, cinterfaces]: map) {
+                        if (cpath.rfind(service_path + "/", 0) != 0) {
+                            continue;
+                        }
+                        if (auto characteristic_it = cinterfaces.find("org.bluez.GattCharacteristic1");
+                            characteristic_it != cinterfaces.end()) {
+                            const PropertyMap &characteristic_property_map = characteristic_it->second;
+                            std::string characteristic_uuid = characteristic_property_map.at("UUID").to_string();
+                            // std::cout << "Found Characteristic at: " << path << "\n" << "  UUID:    " << uuid << "\n";
+                            // print_characteristic_properties(property_map);
+                            if (characteristic_uuid == RECORD_ACCESS_CONTROL_POINT_CHARACTERISTIC_UUID) {
+                                racp_characteristic = get_characteristic(cpath, characteristic_property_map);
+                            }
+                            if (characteristic_uuid == GLUCOSE_MEASUREMENT_CHARACTERISTIC_UUID) {
+                                glucose_measurement_characteristic = get_characteristic(
+                                    cpath, characteristic_property_map);
+                            }
+                            if (characteristic_uuid == GLUCOSE_MEASUREMENT_CONTEXT_CHARACTERISTIC_UUID) {
+                                glucose_measurement_context_characteristic = get_characteristic(
+                                    cpath, characteristic_property_map);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+    void init() {
+        // Create a dispatcher
+        dispatcher = DBus::StandaloneDispatcher::create();
+
+        if (debug_messages) {
+            std::cout << "Dispatcher created." << '\n';
+        }
+
+        // Get connection to system bus
+        system_bus_connection = dispatcher->create_connection(DBus::BusType::SYSTEM);
+        if (debug_messages) {
+            std::cout << "Connected to system bus." << '\n';
+        }
+
+        // Create proxy to BlueZ root path
+        bluez_root_op = system_bus_connection->create_object_proxy("org.bluez", "/");
+        if (debug_messages) {
+            std::cout << "Root object proxy created.\n";
+        }
+
+        // Create proxy to adapter
+        adapter_op = system_bus_connection->create_object_proxy("org.bluez", "/org/bluez/hci0");
+        if (debug_messages) {
+            std::cout << "Adapter object proxy created.\n";
+        }
+    }
+
+
+    void clean_up_pairing_listeners(const std::shared_ptr<DBus::Object> &pairing_agent,
+                                    const std::shared_ptr<DBus::ObjectProxy> &bluez_manager_op,
+                                    std::shared_ptr<DBus::SignalProxy<void(std::string,
+                                                                           std::map<std::string, DBus::Variant>,
+                                                                           std::vector<std::string>)> >
+                                    device_props_signal,
+                                    sigc::connection properties_changed_conn) {
+        // Clean up properties changed callback
+        properties_changed_conn.disconnect();
+        device_props_signal.reset();
+
+        const auto un_register_mp = bluez_manager_op->create_method<void(DBus::Path)>(
+            "org.bluez.AgentManager1",
+            "UnregisterAgent");
+
+        // Unregister agent
+        try {
+            (*un_register_mp)(pairing_agent->path());
+        } catch ([[maybe_unused]] const DBus::Error &e) {
+            // silent ignore
+        }
+
+        pairing_agent->unregister();
+
+        if (debug_messages) {
+            std::cout << "Unregistered pairing agent\n";
+        }
+    }
+
+    void clean_up_connected_and_services_resolved() {
+        selected_device.connected_pp_conn.disconnect();
+        selected_device.connected_pp.reset();
+        selected_device.services_resolved_pp_conn.disconnect();
+        selected_device.services_resolved_pp.reset();
+    }
 }
 
 int main(int argc, const char *argv[]) {
-
     if (!parse_options(argv)) {
         return EXIT_FAILURE;
     }
@@ -1417,7 +1524,8 @@ int main(int argc, const char *argv[]) {
 
                 // Handle timeout (e.g., user took too long to enter PIN)
                 std::cerr << "Error: no reply: " << e.what() << "\n";
-                std::abort();
+                // std::abort();
+                return EXIT_FAILURE;
             } catch (const DBus::Error &e) {
                 clean_up_pairing_listeners(pairing_agent, bluez_manager_op, device_props_signal,
                                            properties_changed_conn);
@@ -1658,16 +1766,9 @@ int main(int argc, const char *argv[]) {
             "WriteValue"
         );
 
-
         std::map<std::string, DBus::Variant> options;
         options["type"] = DBus::Variant(std::string("request"));
 
-
-        // // Send "Report Number of Stored Records" (Opcode 0x04, Operator 0x01 = All records)
-        // const std::vector<uint8_t> count_cmd{0x04, 0x01};
-        // auto count_call = write_value->create_call_message();
-        // count_call << count_cmd << options;
-        // auto return_message =write_value->call(count_call, 5000);
 
         // Wait briefly for device to complete re-init of connection, if bonding exists before app executes.
         // Certain glucose meter(s) initiate queries against GATT services (GAP, CTS) towards host server
@@ -1683,7 +1784,9 @@ int main(int argc, const char *argv[]) {
                 std::cout << "Sent request to device.\n";
             }
         } catch (const DBus::Error &e) {
-            std::cerr << "WriteValue failed: " << e.name() << " - " << e.message() << std::endl;
+            std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: " << e.name() << " - " << e.message() << std::endl;
+
+            return EXIT_FAILURE;
         }
 
 
@@ -1776,7 +1879,11 @@ int main(int argc, const char *argv[]) {
             return EXIT_FAILURE;
         }
 
-        write_measurements_to_file();
+        if (measurements.empty()) {
+            std::cout << "No measurements were recorded." << std::endl;
+        } else {
+            write_measurements_to_file();
+        }
     } catch (const std::exception &e) {
         std::cerr << "D-Bus Error: " << e.what() << std::endl;
         return EXIT_FAILURE;
