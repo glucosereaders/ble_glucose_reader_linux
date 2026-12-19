@@ -402,6 +402,15 @@ namespace {
             auto sensor_status_annunciation = time_offset_field_present
                                                   ? (value[15] | (value[16] << 8))
                                                   : (value[13] | (value[14] << 8));
+
+            if (sensor_status_annunciation != 0) {
+                if (debug_messages) {
+                    std::cout << "Sensor status annunciation: " << sensor_status_annunciation << std::endl;
+                }
+                return std::nullopt;
+            }
+
+
         }
 
         Measurement measurement{.date = new_ymd, .time = new_tod, .value = measured_value};
@@ -1895,10 +1904,7 @@ int main(const int argc, const char *argv[]) {
             return EXIT_FAILURE;
         }
 
-        {
-            std::scoped_lock measurement_lock(measurements_mutex);
-            std::cout << "Read " << measurements.size() << " measurements." << std::endl;
-        }
+
 
         // Stop notifications on characteristics
         auto racp_stop_notify_mp = racp_characteristic_op->create_method<void()>(
@@ -1970,6 +1976,9 @@ int main(const int argc, const char *argv[]) {
         // Write measurements to file
         {
             std::scoped_lock measurement_lock(measurements_mutex);
+
+            std::cout << "Read " << measurements.size() << " measurements." << std::endl;
+
             if (measurements.empty()) {
                 std::cout << "No measurements were recorded." << std::endl;
             } else {
