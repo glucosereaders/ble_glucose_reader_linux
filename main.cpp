@@ -121,8 +121,10 @@ namespace {
 
     std::mutex devices_vector_mutex;
     std::mutex writing_mutex;
+    std::mutex measurements_mutex;
     std::condition_variable writing_cv;
-    bool racp_writing_completed = false;
+    bool racp_response_completed = false;
+    bool racp_report_success = false;
     bool pairing_timed_out = false;
 
     std::mutex connect_mutex;
@@ -168,13 +170,15 @@ namespace {
 
 
     void write_measurements_to_file() {
-        auto now = std::chrono::system_clock::now();
-        std::chrono::zoned_time local_time{std::chrono::current_zone(), now};
 
         std::string output_filename;
+
         if (!provided_filename.empty()) {
             output_filename = provided_filename;
         } else {
+            auto now = std::chrono::system_clock::now();
+            std::chrono::zoned_time local_time{std::chrono::current_zone(), now};
+
             std::string file_extension;
             switch (output_file_format) {
                 case CSV:
@@ -191,7 +195,6 @@ namespace {
                                                                      local_time.get_local_time()), file_extension);
         }
 
-        std::filesystem::remove(output_filename);
         std::ofstream outFile(output_filename);
 
         if (!outFile.is_open()) {
@@ -205,6 +208,7 @@ namespace {
 
         bool first = true;
 
+
         for (auto &[date, time, value, meal_ctx]: measurements | std::views::values) {
             if (!first) {
                 if (output_file_format == JSON) {
@@ -217,19 +221,23 @@ namespace {
                 outFile << "  [";
             }
 
+            auto mvalue = value;
+
             if (output_measurement_unit == MG_PER_DL) {
-                value *= 18.016f;
+                mvalue *= 18.016f;
             }
 
             outFile << std::format("\"{:%Y-%m-%d}", date) << " " << std::format("{:%H:%M:%S}\"", time) << ",";
             if (output_measurement_unit == MG_PER_DL) {
-                outFile << static_cast<int>(std::lround(value));
+                outFile << static_cast<int>(std::lround(mvalue));
             } else {
-                outFile << std::format("{:.1f}", value);
+                outFile << std::format("{:.1f}", mvalue);
             }
 
             if (meal_ctx != 0) {
                 outFile << "," << convert_meal_context_to_string(meal_ctx);
+            } else if (output_file_format == CSV) {
+                outFile << ",";
             }
 
             if (output_file_format == JSON) {
@@ -241,13 +249,14 @@ namespace {
 
         if (output_file_format == JSON) {
             outFile << "\n]\n";
+        } else if (!first) {
+            outFile << '\n';
         }
 
         outFile.close();
 
         std::cout << "Wrote measurements to file: " << output_filename << "\n";
     }
-
 
 
     float convert_med_float_16(uint8_t lsb, uint8_t msb, const int add_to_exp) {
@@ -349,7 +358,6 @@ namespace {
         if (time_offset_field_present) {
             time_offset = static_cast<std::int16_t>(value[10] | (value[11] << 8));
         }
-
 
 
         // Convert base time
@@ -492,7 +500,7 @@ Read measurements from glucose meter device \n\
     }
 
 
-    bool parse_options(const int argc, const char **argv) {
+    int parse_options(const int argc, const char **argv) {
         argh::parser cmdl({
             "-u", "--unit", "-f", "--filename", "-s", "--scan-duration", "-o", "--output"
         });
@@ -509,7 +517,7 @@ Read measurements from glucose meter device \n\
 
         if (cmdl[{"h", "help"}]) {
             print_help(app_name);
-            return false;
+            return 0;
         }
 
 
@@ -526,7 +534,7 @@ Read measurements from glucose meter device \n\
                 output_measurement_unit = MG_PER_DL;
             } else {
                 std::cerr << "Invalid value for unit: " << provided_unit << '\n';
-                return false;
+                return -1;
             }
         }
 
@@ -539,7 +547,7 @@ Read measurements from glucose meter device \n\
                 }
             } catch ([[maybe_unused]] const std::exception &e) {
                 std::cerr << "Invalid value for scan duration: " << scan_duration_str << '\n';
-                return false;
+                return -1;
             }
         }
 
@@ -560,11 +568,11 @@ Read measurements from glucose meter device \n\
                 output_file_format = JSON;
             } else {
                 std::cerr << "Invalid value for output format: " << output_format << '\n';
-                return false;
+                return -1;
             }
         }
 
-        return true;
+        return 1;
     }
 
 
@@ -731,15 +739,19 @@ Read measurements from glucose meter device \n\
                     return;
                 }
 
-                // Update if measurement entry exists for key
-                if (auto [key, mval] = *measurement; measurements.contains(key)) {
-                    auto old_measurement = measurements[key];
-                    old_measurement.date = mval.date;
-                    old_measurement.time = mval.time;
-                    old_measurement.value = mval.value;
-                    measurements[key] = old_measurement;
-                } else {
-                    measurements.insert({key, mval});
+                {
+                    std::scoped_lock lock(measurements_mutex);
+
+                    // Update if measurement entry exists for key
+                    if (auto [key, mval] = *measurement; measurements.contains(key)) {
+                        auto old_measurement = measurements[key];
+                        old_measurement.date = mval.date;
+                        old_measurement.time = mval.time;
+                        old_measurement.value = mval.value;
+                        measurements[key] = old_measurement;
+                    } else {
+                        measurements.insert({key, mval});
+                    }
                 }
             }
         }
@@ -774,47 +786,43 @@ Read measurements from glucose meter device \n\
 
             if (debug_messages) {
                 std::cout << " -> Value: ";
-            }
 
-            for (const auto i: value) {
-                if (debug_messages) {
+                for (const auto i: value) {
                     std::cout << std::hex << std::uppercase << std::setfill('0') << std::setw(2) << static_cast<int>(i)
                             <<
                             std::dec << " ";
                 }
-            }
 
-            if (debug_messages) {
                 std::cout << "\n";
             }
 
-            if (value.size() != 4) {
-                std::cerr << "Invalid response size: " << value.size() << "\n";
-            } else {
-                if (value[0] != 0x06 || value[1] != 0x00 || value[2] != 0x01) {
-                    std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase <<
-                            std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
-                    return;
+            {
+                std::lock_guard lock(writing_mutex);
+
+                if (value.size() != 4) {
+                    std::cerr << "Invalid response size: " << value.size() << "\n";
+                } else {
+                    if (value[0] != 0x06 || value[1] != 0x00 || value[2] != 0x01) {
+                        std::cerr << "Invalid response (unexpected op code): " << std::hex << std::uppercase <<
+                                std::setfill('0') << std::setw(2) << static_cast<int>(value[0]) << std::dec << "\n";
+                    } else {
+                        if (value[3] == 0x01) {
+                            if (debug_messages) {
+                                std::cout << "RACP response success for Report All Records\n";
+                            }
+                            racp_report_success = true;
+                        } else {
+                            std::cerr << "RACP response failed for Report All Records\n";
+                        }
+                    }
                 }
 
-                if (value[3] == 0x06) {
-                    std::cout << "No records found on device\n";
-                }
-
-                if (value[3] == 0x08) {
-                    std::cerr << "Retrieving records from device did not complete\n";
-                }
-
-                {
-                    std::lock_guard lock(writing_mutex);
-                    racp_writing_completed = true;
-                }
-
-                writing_cv.notify_one();
+                racp_response_completed = true;
             }
+
+            writing_cv.notify_one();
         }
     }
-
 
     void on_properties_changed_for_glucose_measurement_context([[maybe_unused]] const std::string &interface,
                                                                PropertyMap changed_props,
@@ -902,14 +910,18 @@ Read measurements from glucose meter device \n\
 
                 const auto ctx = value[meal_ctx_index];
 
-                // Update if measurement entry exists for key
-                if (measurements.contains(seq_no)) {
-                    auto old_measurement = measurements[seq_no];
-                    old_measurement.meal_ctx = ctx;
-                    measurements[seq_no] = old_measurement;
-                } else {
-                    Measurement mval{.meal_ctx = ctx};
-                    measurements.insert({seq_no, mval});
+                {
+                    std::scoped_lock lock(measurements_mutex);
+
+                    // Update if measurement entry exists for key
+                    if (measurements.contains(seq_no)) {
+                        auto old_measurement = measurements[seq_no];
+                        old_measurement.meal_ctx = ctx;
+                        measurements[seq_no] = old_measurement;
+                    } else {
+                        Measurement mval{.meal_ctx = ctx};
+                        measurements.insert({seq_no, mval});
+                    }
                 }
             }
         }
@@ -1154,7 +1166,7 @@ Read measurements from glucose meter device \n\
             if (auto service_it = interfaces.find("org.bluez.GattService1"); service_it != interfaces.end()) {
                 const PropertyMap &property_map = service_it->second;
 
-                if (!property_map.contains("UUID") || !property_map.contains("Primary")) {
+                if (!property_map.contains("UUID") or !property_map.contains("Primary")) {
                     continue;
                 }
 
@@ -1176,18 +1188,21 @@ Read measurements from glucose meter device \n\
                         if (auto characteristic_it = characteristics.find("org.bluez.GattCharacteristic1");
                             characteristic_it != characteristics.end()) {
                             const PropertyMap &characteristic_property_map = characteristic_it->second;
-                            std::string characteristic_uuid = characteristic_property_map.at("UUID").to_string();
+                            if (characteristic_property_map.contains("UUID")) {
+                                std::string characteristic_uuid = characteristic_property_map.at("UUID").
+                                        to_string();
 
-                            if (characteristic_uuid == RECORD_ACCESS_CONTROL_POINT_CHARACTERISTIC_UUID) {
-                                racp_characteristic = get_characteristic(cpath, characteristic_property_map);
-                            }
-                            if (characteristic_uuid == GLUCOSE_MEASUREMENT_CHARACTERISTIC_UUID) {
-                                glucose_measurement_characteristic = get_characteristic(
-                                    cpath, characteristic_property_map);
-                            }
-                            if (characteristic_uuid == GLUCOSE_MEASUREMENT_CONTEXT_CHARACTERISTIC_UUID) {
-                                glucose_measurement_context_characteristic = get_characteristic(
-                                    cpath, characteristic_property_map);
+                                if (characteristic_uuid == RECORD_ACCESS_CONTROL_POINT_CHARACTERISTIC_UUID) {
+                                    racp_characteristic = get_characteristic(cpath, characteristic_property_map);
+                                }
+                                if (characteristic_uuid == GLUCOSE_MEASUREMENT_CHARACTERISTIC_UUID) {
+                                    glucose_measurement_characteristic = get_characteristic(
+                                        cpath, characteristic_property_map);
+                                }
+                                if (characteristic_uuid == GLUCOSE_MEASUREMENT_CONTEXT_CHARACTERISTIC_UUID) {
+                                    glucose_measurement_context_characteristic = get_characteristic(
+                                        cpath, characteristic_property_map);
+                                }
                             }
                         }
                     }
@@ -1260,11 +1275,22 @@ Read measurements from glucose meter device \n\
         selected_device.services_resolved_pp_conn.disconnect();
         selected_device.services_resolved_pp.reset();
     }
+
+    void validate_measurements() {
+        {
+            std::scoped_lock measurement_lock(measurements_mutex);
+            std::erase_if(measurements, [](const auto &item) {
+                return item.second.value == 0.0 or !item.second.date.ok();
+            });
+        }
+    }
 }
 
-int main(const int argc, const char *argv[]) {
 
-    if (!parse_options(argc, argv)) {
+int main(const int argc, const char *argv[]) {
+    if (auto result = parse_options(argc, argv); result == -1) {
+        return EXIT_FAILURE;
+    } else if (result == 0) {
         return EXIT_SUCCESS;
     }
 
@@ -1564,7 +1590,8 @@ int main(const int argc, const char *argv[]) {
                 return EXIT_FAILURE;
             }
 
-            clean_up_pairing_listeners(pairing_agent, bluez_manager_op, device_props_signal, properties_changed_conn);
+            clean_up_pairing_listeners(pairing_agent, bluez_manager_op, device_props_signal,
+                                       properties_changed_conn);
         } else {
             if (debug_messages) {
                 std::cout << "Device is already bonded\n";
@@ -1591,9 +1618,11 @@ int main(const int argc, const char *argv[]) {
                 "org.bluez.Device1",
                 "ServicesResolved"
             );
-            selected_device.services_resolved_pp_conn = selected_device.services_resolved_pp->signal_property_changed().
+            selected_device.services_resolved_pp_conn = selected_device.services_resolved_pp->
+                    signal_property_changed().
                     connect(
-                        sigc::bind(sigc::ptr_fun(&on_services_resolved_changed_when_connecting), selected_device.path));
+                        sigc::bind(sigc::ptr_fun(&on_services_resolved_changed_when_connecting),
+                                   selected_device.path));
 
 
             // Blocking call, wait for max 5 second
@@ -1656,8 +1685,10 @@ int main(const int argc, const char *argv[]) {
             clean_up_connected_and_services_resolved();
 
             if (debug_messages) {
-                std::cout << "Device bonded: " << std::boolalpha << selected_device.bonded << std::noboolalpha << "\n";
-                std::cout << "Device connected: " << std::boolalpha << selected_device.connected << std::noboolalpha <<
+                std::cout << "Device bonded: " << std::boolalpha << selected_device.bonded << std::noboolalpha <<
+                        "\n";
+                std::cout << "Device connected: " << std::boolalpha << selected_device.connected << std::noboolalpha
+                        <<
                         "\n";
                 std::cout << "Services resolved: " << std::boolalpha << selected_device.services_resolved <<
                         std::noboolalpha << "\n";
@@ -1742,7 +1773,8 @@ int main(const int argc, const char *argv[]) {
             glucose_measurement_context_properties_changed_sp->connect(
                 sigc::bind(sigc::ptr_fun(&on_properties_changed_for_glucose_measurement_context), gmcc_path));
             if (debug_messages) {
-                std::cout << "glucose measurement context characteristic properties changed signal proxy registered\n";
+                std::cout <<
+                        "glucose measurement context characteristic properties changed signal proxy registered\n";
             }
             // Call StartNotify
             glucose_measurement_context_start_notify_mp = glucose_measurement_context_characteristic_op->
@@ -1810,8 +1842,8 @@ int main(const int argc, const char *argv[]) {
             }
         } catch (const DBus::Error &e) {
             clean_up_connected_and_services_resolved();
-            std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: " << e.name()
-                    << " - " << e.message() << std::endl;
+            std::cerr << "Requesting measurement records from device failed. Operation WriteValue failed: "
+                    << e.name() << " - " << e.message() << std::endl;
 
             return EXIT_FAILURE;
         }
@@ -1820,9 +1852,9 @@ int main(const int argc, const char *argv[]) {
         auto then = std::chrono::steady_clock::now();
 
         std::unique_lock lock(writing_mutex);
-        writing_cv.wait_for(lock, 25000ms, [] { return racp_writing_completed; });
+        writing_cv.wait_for(lock, 25000ms, [] { return racp_response_completed; });
 
-        if (racp_writing_completed) {
+        if (racp_report_success) {
             if (debug_messages) {
                 std::cout << "RACP write completed.\n";
             }
@@ -1838,14 +1870,18 @@ int main(const int argc, const char *argv[]) {
             clean_up_connected_and_services_resolved();
 
             std::cerr << "RACP write not completed.\n";
-            std::cerr << "Read " << measurements.size() << " measurements" << std::endl;
-            std::cerr << "Try to reconnect the device\n";
+            {
+                std::scoped_lock measurement_lock(measurements_mutex);
+                std::cerr << "Read " << measurements.size() << " measurements" << std::endl;
+            }
 
             return EXIT_FAILURE;
         }
 
-        std::cout << "Read " << measurements.size() << " measurements." << std::endl;
-
+        {
+            std::scoped_lock measurement_lock(measurements_mutex);
+            std::cout << "Read " << measurements.size() << " measurements." << std::endl;
+        }
 
         // Stop notifications on characteristics
         auto racp_stop_notify_mp = racp_characteristic_op->create_method<void()>(
@@ -1874,7 +1910,8 @@ int main(const int argc, const char *argv[]) {
                     std::cout << "Sent glucose measurement context StopNotify to device.\n";
                 }
             } catch (const DBus::Error &e) {
-                std::cerr << "glucose measurement context StopNotify failed: " << e.name() << " - " << e.message() <<
+                std::cerr << "glucose measurement context StopNotify failed: " << e.name() << " - " << e.message()
+                        <<
                         std::endl;
             }
         }
@@ -1909,10 +1946,18 @@ int main(const int argc, const char *argv[]) {
             return EXIT_FAILURE;
         }
 
-        if (measurements.empty()) {
-            std::cout << "No measurements were recorded." << std::endl;
-        } else {
-            write_measurements_to_file();
+        // Remove incomplete or error measurements
+        validate_measurements();
+
+
+        // Write measurements to file
+        {
+            std::scoped_lock measurement_lock(measurements_mutex);
+            if (measurements.empty()) {
+                std::cout << "No measurements were recorded." << std::endl;
+            } else {
+                write_measurements_to_file();
+            }
         }
     } catch (const std::exception &e) {
         std::cerr << "D-Bus Error: " << e.what() << std::endl;
