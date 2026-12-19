@@ -170,7 +170,6 @@ namespace {
 
 
     void write_measurements_to_file() {
-
         std::string output_filename;
 
         if (!provided_filename.empty()) {
@@ -538,16 +537,20 @@ Read measurements from glucose meter device \n\
             }
         }
 
-        if (std::string scan_duration_str = cmdl({"s", "scan-duration"}).str(); !scan_duration_str.empty()) {
-            try {
-                const auto s_duration = static_cast<uint8_t>(stoi(scan_duration_str));
-                scan_duration_secs = s_duration;
-                if (debug_messages) {
-                    std::cout << "Scan duration: " << static_cast<int>(scan_duration_secs) << '\n';
-                }
-            } catch ([[maybe_unused]] const std::exception &e) {
-                std::cerr << "Invalid value for scan duration: " << scan_duration_str << '\n';
+        if (const auto scan_param = cmdl({"s", "scan-duration"})) {
+            const std::string scan_str = scan_param.str();
+            std::uint8_t duration = 0;
+            const auto [ptr, ec] = std::from_chars(scan_str.data(), scan_str.data() + scan_str.size(), duration);
+
+            // Rejects non-digits, trailing garbage, negative numbers, and values > 255 (or 0)
+            if (ec != std::errc{} || ptr != scan_str.data() + scan_str.size() || duration == 0) {
+                std::cerr << "Invalid value for scan duration (must be 1-255 seconds): " << scan_str << '\n';
                 return -1;
+            }
+
+            scan_duration_secs = duration;
+            if (debug_messages) {
+                std::cout << "Scan duration: " << static_cast<int>(scan_duration_secs) << "s\n";
             }
         }
 
@@ -1018,14 +1021,15 @@ Read measurements from glucose meter device \n\
 
         if (const int ret = poll(&pfd, 1, user_input_timeout_ms); ret > 0 && pfd.revents & POLLIN) {
             if (std::string passkey; std::getline(std::cin, passkey)) {
-                try {
-                    const auto ret_pk = static_cast<std::uint32_t>(std::stoul(passkey));
-                    return ret_pk;
-                } catch ([[maybe_unused]] const std::exception &e) {
-                    std::cerr << "Invalid input for passkey\n";
+                std::uint32_t ret_pk = 0;
+                const auto [ptr, ec] = std::from_chars(passkey.data(), passkey.data() + passkey.size(), ret_pk);
+
+                if (ec != std::errc{} || ptr != passkey.data() + passkey.size() || passkey.size() > 6) {
+                    std::cerr << "Invalid input for passkey: must be up to 6 digits\n";
+                    throw DBus::Error("org.bluez.Error.Rejected", "invalid passkey");
                 }
-            } else {
-                std::cerr << "getline error" << '\n';
+
+                return ret_pk;
             }
         } else if (ret == 0) {
             std::cout << "\nNo passkey entered in time\n";
@@ -1717,8 +1721,20 @@ int main(const int argc, const char *argv[]) {
         }
         check_gatt_services(selected_device.path, managed_objects_result);
 
-        // Set up glucose measurement characteristic
 
+        // Verify characteristics paths
+        if (glucose_measurement_characteristic.path.empty()) {
+            std::cerr << "Glucose measurement characteristic not found.\n";
+            return EXIT_FAILURE;
+        }
+
+        if (racp_characteristic.path.empty()) {
+            std::cerr << "RACP characteristic not found.\n";
+            return EXIT_FAILURE;
+        }
+
+        // Set up glucose measurement characteristic
+        //
         // Create proxy object to glucose measurement characteristic
         auto glucose_measurement_characteristic_op = system_bus_connection->create_object_proxy(
             "org.bluez", glucose_measurement_characteristic.path);
@@ -1786,6 +1802,7 @@ int main(const int argc, const char *argv[]) {
         }
 
         // Set up record access control point characteristic
+
 
         // Create proxy object to  RACP characteristic
         auto racp_characteristic_op = system_bus_connection->create_object_proxy(
